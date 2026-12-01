@@ -1,0 +1,136 @@
+schema_version: 1
+suites:
+  version-check:
+    framework: command
+    command:
+      executable: node
+      args:
+        - scripts/check-version.mjs
+      cwd: .
+      timeout: 1m
+      environment_allowlist:
+        - CI
+        - NODE_ENV
+    covers:
+      - project-tooling
+    level: static
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: true
+    platforms:
+      - windows
+      - linux
+      - macos
+    execution: once_per_change
+    portable: true
+    canonical_platform: linux
+
+  typecheck:
+    framework: command
+    command:
+      executable: node
+      args:
+        - node_modules/typescript/bin/tsc
+        - --noEmit
+      cwd: .
+      timeout: 3m
+      environment_allowlist:
+        - CI
+        - NODE_ENV
+    covers:
+      - project-tooling
+      - domain
+      - platform-contract
+      - diagnostics
+      - platform-driver
+      - storage-runtime
+      - extension-ui
+    level: static
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: true
+    platforms:
+      - windows
+      - linux
+      - macos
+    execution: once_per_change
+    portable: true
+    canonical_platform: linux
+
+  unit:
+    framework: command
+    command:
+      executable: node
+      args:
+        - --test
+        - test/batch.test.ts
+        - test/diagnostics.test.ts
+        - test/drop-files.test.ts
+        - test/memory.test.ts
+        - test/parseJob.test.ts
+        - test/sitemap.test.ts
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+        - NODE_ENV
+    covers:
+      - domain
+      - platform-contract
+      - diagnostics
+      - platform-driver
+      - storage-runtime
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+      - linux
+      - macos
+    execution: once_per_change
+    portable: true
+    canonical_platform: linux
+
+  build:
+    framework: command
+    command:
+      executable: node
+      args:
+        - scripts/build.mjs
+      cwd: .
+      timeout: 3m
+      environment_allowlist:
+        - CI
+        - NODE_ENV
+    covers:
+      - project-tooling
+      - domain
+      - platform-contract
+      - diagnostics
+      - platform-driver
+      - storage-runtime
+      - extension-ui
+    level: integration
+    critical: true
+    depends_on:
+      - typecheck
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: true
+    platforms:
+      - windows
+      - linux
+      - macos
+    execution: once_per_change
+    portable: true
+    canonical_platform: linux
+
+regressions: []

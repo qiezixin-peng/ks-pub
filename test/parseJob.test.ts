@@ -1,0 +1,270 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+  applyRelativePaths,
+  decodeTextBytes,
+  extractSingerFromDir,
+  findICloudMaterialStubs,
+  parseBatchJobs,
+  parseCredits,
+  partitionBatchProjects,
+  pickLyricFile,
+  pickPlayerScreenshot,
+  stemName,
+} from "../src/lib/parseJob.ts";
+import { validateBatch } from "../src/lib/batch.ts";
+
+function f(name: string, content = "x"): File {
+  return new File([content], name, { type: "application/octet-stream" });
+}
+
+function fp(path: string, content = "x"): File {
+  const file = f(path.split("/").at(-1) ?? path, content) as File & { webkitRelativePath: string };
+  Object.defineProperty(file, "webkitRelativePath", { value: path, configurable: true });
+  return file;
+}
+
+const sampleLyrics = `词 Lyrics：搞什么音乐\\山踏嵽
+曲 Composed：搞什么音乐\\Leicha
+OP：丁登音乐
+出品人 Publisher：苏彬
+编曲 Arranger：搞什么音乐\\Leicha
+【未经著作权人许可不得翻唱翻录或使用】
+
+推窗轻嗅晨风凉 檐下新燕啄泥忙
+一抹春妆赴春光`;
+
+test("parseCredits 保留完整署名并忽略编曲与时间戳", () => {
+  const withBomAndLrc = `\uFEFF[00:00.00]词 Lyrics：搞什么音乐\\山踏嵽\n[00:01.00]曲 Composed：搞什么音乐\\Leicha\n[00:02.00]编曲 Arranger：不该匹配`;
+  const credits = parseCredits(withBomAndLrc);
+  assert.equal(credits.lyricist, "搞什么音乐\\山踏嵽");
+  assert.equal(credits.composer, "搞什么音乐\\Leicha");
+
+  const alt = parseCredits("作词：张三\n作曲：李四\n编曲：王五");
+  assert.equal(alt.lyricist, "张三");
+  assert.equal(alt.composer, "李四");
+});
+
+test("stemName 正确剥离倍速和版本后缀", () => {
+  assert.equal(stemName("一抹春妆赴春光（0.8x）.wav"), "一抹春妆赴春光");
+  assert.equal(stemName("一抹春妆赴春光（1.2x）.png"), "一抹春妆赴春光");
+  assert.equal(stemName("一抹春妆赴春光.wav"), "一抹春妆赴春光");
+  assert.equal(stemName("夜曲（加速版）.mp3"), "夜曲");
+  assert.equal(stemName("Song (Remix).wav"), "Song (Remix)");
+});
+
+test("extractSingerFromDir 支持 歌手-歌名、连字符歌名 与 歌名-歌手", () => {
+  assert.equal(extractSingerFromDir("姜南溪-一抹春妆赴春光", "一抹春妆赴春光"), "姜南溪");
+  assert.equal(extractSingerFromDir("姜南溪-一抹春妆赴春光（0.8x）", "一抹春妆赴春光（0.8x）"), "姜南溪");
+  assert.equal(extractSingerFromDir("姜南溪-夜-未央", "夜-未央"), "姜南溪");
+  assert.equal(extractSingerFromDir("夜曲-周杰伦", "夜曲"), "周杰伦");
+});
+
+test("pickPlayerScreenshot 严格忽略封面图并精准匹配歌名截图", () => {
+  const cover = f("封面.jpg", "cover");
+  const coverUpper = f("Cover (1).png", "cover2");
+  const shot = f("一抹春妆赴春光（0.8x）.png", "png");
+  assert.equal(pickPlayerScreenshot([cover, coverUpper, shot], "一抹春妆赴春光（0.8x）", true)?.name, "一抹春妆赴春光（0.8x）.png");
+  assert.equal(pickPlayerScreenshot([cover, coverUpper], "一抹春妆赴春光", true), undefined);
+});
+
+test("parseBatchJobs 解析快手三版本目录：排序、忽略封面、留空录音录像创作者", () => {
+  const dirs = [
+    "【快手】物料/姜南溪-一抹春妆赴春光（1.2x）",
+    "【快手】物料/姜南溪-一抹春妆赴春光",
+    "【快手】物料/姜南溪-一抹春妆赴春光（0.8x）",
+  ];
+  const files: File[] = [
+    fp("【快手】物料/__MACOSX/._temp.wav", "junk"),
+    fp("【快手】物料/姜南溪-一抹春妆赴春光/.DS_Store", "junk"),
+  ];
+  const textByRelPath: Record<string, string> = {};
+
+  for (const dir of dirs) {
+    const folder = dir.split("/").at(-1)!;
+    const song = folder.replace(/^姜南溪-/, "");
+    const wav = fp(`${dir}/${song}.wav`, "wav-bytes");
+    const png = fp(`${dir}/${song}.png`, "png-bytes");
+    const txt = fp(`${dir}/${song}.txt`, sampleLyrics);
+    const cover = fp(`${dir}/封面.jpg`, "cover-bytes");
+    files.push(wav, png, txt, cover);
+    textByRelPath[`${dir}/${song}.txt`] = sampleLyrics;
+  }
+
+  const projects = partitionBatchProjects(files);
+  assert.equal(projects.length, 3);
+
+  const items = parseBatchJobs({ files, textByRelPath, uploadType: "词曲作品" });
+  assert.equal(items.length, 3);
+  assert.deepEqual(
+    items.map((item) => item.job.musicName),
+    ["一抹春妆赴春光", "一抹春妆赴春光（0.8x）", "一抹春妆赴春光（1.2x）"],
+  );
+
+  for (const item of items) {
+    assert.equal(item.job.uploadType, "词曲作品");
+    assert.equal(item.job.actor, "姜南溪");
+    assert.equal(item.job.lyricist, "搞什么音乐\\山踏嵽");
+    assert.equal(item.job.composer, "搞什么音乐\\Leicha");
+    assert.equal(item.job.audiovisualOwner, "");
+    assert.equal(item.job.screenshotFile, `${item.job.musicName}.png`);
+    assert.equal(item.job.audioFile, `${item.job.musicName}.wav`);
+    assert.equal(item.job.lyricFile, `${item.job.musicName}.txt`);
+    assert.equal(item.files.length, 3);
+    assert.ok(!item.files.some((file) => file.name === "封面.jpg"));
+  }
+  validateBatch(items);
+});
+
+test("decodeTextBytes 兼容 UTF-8 与 GB18030 歌词文件", () => {
+  const utf8 = new TextEncoder().encode("词：测试\n曲：作曲人");
+  assert.equal(decodeTextBytes(utf8.buffer), "词：测试\n曲：作曲人");
+
+  // GB18030 编码的 "词：测试"
+  const gbk = new Uint8Array([0xb4, 0xca, 0xa3, 0xba, 0xb2, 0xe2, 0xca, 0xd4]);
+  assert.equal(decodeTextBytes(gbk.buffer), "词：测试");
+});
+
+test("缺少非封面截图、超过30字、不支持的音频格式会明确报错", () => {
+  const onlyCover = [
+    fp("目录/姜南溪-歌A/歌A.wav", "wav"),
+    fp("目录/姜南溪-歌A/封面.jpg", "cover"),
+    fp("目录/姜南溪-歌A/歌A.txt", sampleLyrics),
+  ];
+  const parsedNoShot = parseBatchJobs({
+    files: onlyCover,
+    textByRelPath: { "目录/姜南溪-歌A/歌A.txt": sampleLyrics },
+  });
+  assert.throws(() => validateBatch(parsedNoShot), /播放器截图（不可使用封面图）/);
+
+  const longName = "一".repeat(31);
+  const longFiles = [
+    fp(`目录/姜南溪-${longName}/${longName}.wav`, "wav"),
+    fp(`目录/姜南溪-${longName}/${longName}.png`, "png"),
+    fp(`目录/姜南溪-${longName}/${longName}.txt`, sampleLyrics),
+  ];
+  const parsedLong = parseBatchJobs({
+    files: longFiles,
+    textByRelPath: { [`目录/姜南溪-${longName}/${longName}.txt`]: sampleLyrics },
+  });
+  assert.throws(() => validateBatch(parsedLong), /歌曲名称超过30字/);
+
+  assert.throws(
+    () =>
+      parseBatchJobs({
+        files: [fp("目录/姜南溪-歌B/歌B.flac", "flac")],
+        textByRelPath: {},
+      }),
+    /仅支持 mp3 \/ wav/,
+  );
+});
+
+test("pickLyricFile 与 applyRelativePaths 行为正确", () => {
+  const a = f("甲.txt", "1");
+  const b = f("乙.lrc", "2");
+  assert.equal(pickLyricFile([a, b], "乙", false)?.name, "乙.lrc");
+
+  const plain = [f("a.wav"), f("b.png")];
+  applyRelativePaths(plain, ["A\\a.wav", "A\\b.png"]);
+  assert.equal((plain[0] as File & { webkitRelativePath?: string }).webkitRelativePath, "A/a.wav");
+});
+
+const realMaterialsRoot = "D:\\三喜\\【快手】物料";
+test("真实物料目录 D:\\三喜\\【快手】物料 完整解析并通过校验", { skip: !existsSync(realMaterialsRoot) }, () => {
+  const files: File[] = [];
+  const textByRelPath: Record<string, string> = {};
+
+  const walk = (absDir: string, relPrefix: string) => {
+    for (const entry of readdirSync(absDir)) {
+      const full = join(absDir, entry);
+      const rel = `${relPrefix}/${entry}`;
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        walk(full, rel);
+      } else {
+        const bytes = readFileSync(full);
+        const file = new File([bytes], entry, { type: "application/octet-stream" });
+        Object.defineProperty(file, "webkitRelativePath", { value: rel, configurable: true });
+        files.push(file);
+        if (/\.txt$/i.test(entry)) {
+          textByRelPath[rel] = decodeTextBytes(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        }
+      }
+    }
+  };
+  walk(realMaterialsRoot, "【快手】物料");
+
+  const items = parseBatchJobs({ files, textByRelPath, uploadType: "词曲作品" });
+  assert.equal(items.length, 3);
+  validateBatch(items);
+  assert.deepEqual(
+    items.map((item) => [item.job.musicName, item.job.actor, item.job.screenshotFile, item.job.audioFile, item.job.lyricFile]),
+    [
+      ["一抹春妆赴春光", "姜南溪", "一抹春妆赴春光.png", "一抹春妆赴春光.wav", "一抹春妆赴春光.txt"],
+      ["一抹春妆赴春光（0.8x）", "姜南溪", "一抹春妆赴春光（0.8x）.png", "一抹春妆赴春光（0.8x）.wav", "一抹春妆赴春光（0.8x）.txt"],
+      ["一抹春妆赴春光（1.2x）", "姜南溪", "一抹春妆赴春光（1.2x）.png", "一抹春妆赴春光（1.2x）.wav", "一抹春妆赴春光（1.2x）.txt"],
+    ],
+  );
+  for (const item of items) {
+    assert.equal(item.job.lyricist, "搞什么音乐\\山踏嵽");
+    assert.equal(item.job.composer, "搞什么音乐\\Leicha");
+    assert.equal(item.job.audiovisualOwner, "");
+  }
+});
+
+test("macOS NFD 文件名、AppleDouble ._ 文件、en-dash、UTF-16 BOM 与 CR 换行全兼容", () => {
+  const nfdSong = "Cafe\u0301";
+  const nfcSong = nfdSong.normalize("NFC");
+  const files = [
+    fp(`目录/姜南溪\u2013${nfcSong}/._${nfcSong}.wav`, "appledouble-garbage"),
+    fp(`目录/姜南溪\u2013${nfcSong}/${nfdSong}.wav`, "wav"),
+    fp(`目录/姜南溪\u2013${nfcSong}/${nfdSong}.png`, "png"),
+    fp(`目录/姜南溪\u2013${nfcSong}/${nfdSong}.txt`, "txt"),
+  ];
+  const nfcLyricKey = `目录/姜南溪\u2013${nfcSong}/${nfcSong}.txt`;
+  const items = parseBatchJobs({
+    files,
+    textByRelPath: { [nfcLyricKey]: "词：林夕\r曲：雷颂德\r\r正文歌词" },
+  });
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.job.musicName, nfcSong);
+  assert.equal(items[0]!.job.actor, "姜南溪");
+  assert.equal(items[0]!.job.lyricist, "林夕");
+  assert.equal(items[0]!.job.composer, "雷颂德");
+  assert.equal(items[0]!.job.audioFile, `${nfcSong}.wav`);
+  assert.equal(items[0]!.job.screenshotFile, `${nfcSong}.png`);
+  assert.equal(items[0]!.job.lyricFile, `${nfcSong}.txt`);
+  validateBatch(items);
+
+  // UTF-16LE BOM 与 UTF-16BE BOM
+  const utf16Content = "作词：张三\r作曲：李四";
+  const le = new Uint8Array(2 + utf16Content.length * 2);
+  le[0] = 0xff;
+  le[1] = 0xfe;
+  for (let i = 0; i < utf16Content.length; i++) {
+    const code = utf16Content.charCodeAt(i);
+    le[2 + i * 2] = code & 0xff;
+    le[2 + i * 2 + 1] = code >> 8;
+  }
+  assert.equal(decodeTextBytes(le.buffer), utf16Content);
+
+  const be = new Uint8Array(2 + utf16Content.length * 2);
+  be[0] = 0xfe;
+  be[1] = 0xff;
+  for (let i = 0; i < utf16Content.length; i++) {
+    const code = utf16Content.charCodeAt(i);
+    be[2 + i * 2] = code >> 8;
+    be[2 + i * 2 + 1] = code & 0xff;
+  }
+  assert.equal(decodeTextBytes(be.buffer), utf16Content);
+
+  // iCloud 占位文件识别
+  const stubs = findICloudMaterialStubs([
+    fp("【快手】物料/姜南溪-夜曲/.夜曲.wav.icloud", ""),
+    fp("【快手】物料/姜南溪-夜曲/笔记.txt", ""),
+  ]);
+  assert.deepEqual(stubs, ["【快手】物料/姜南溪-夜曲/.夜曲.wav.icloud"]);
+});

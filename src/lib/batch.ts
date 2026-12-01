@@ -1,0 +1,247 @@
+import {
+  AUDIO_EXT, IMG_EXT, LYRIC_EXT,
+  MAX_AUDIO_BYTES, MAX_FIELD_LEN, MAX_IMAGE_BYTES, MAX_LYRIC_BYTES,
+} from "./parseJob.ts";
+import type { PublishQueueItem } from "./types.ts";
+
+export class DuplicateCompositionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DuplicateCompositionError";
+  }
+}
+
+export type BatchPhase = "ready" | "navigating" | "filling" | "review" | "submitting" | "waiting" | "done";
+
+export interface Batch {
+  /** 1 = 快手词曲流式批量导入。 */
+  formatVersion?: number;
+  items: PublishQueueItem[];
+  index: number;
+  phase: BatchPhase;
+  paused: boolean;
+  autoSubmit: boolean;
+  finishToList: boolean;
+  message: string;
+  scanComplete?: boolean;
+}
+
+export const CURRENT_BATCH_FORMAT_VERSION = 1;
+
+export function batchCompletionMessage(batch: Batch): string {
+  const submitted = batch.items.filter(item => item.status === "submitted").length;
+  const skipped = batch.items.filter(item => item.status === "skipped").length;
+  return `队列完成：已提交 ${submitted} 首，重复跳过 ${skipped} 首`;
+}
+
+/** 运行中且未暂停的队列允许继续流式追加下一批文件夹。 */
+export function canAppendImport(batch: Batch | null | undefined): boolean {
+  return !!batch && batch.phase !== "done" && !batch.paused;
+}
+
+/** 后续项目持久化后释放处于等待扫描状态的执行器。 */
+export function releaseWaitingBatch(batch: Batch): boolean {
+  if (batch.phase !== "waiting" || batch.index >= batch.items.length) return false;
+  batch.phase = "navigating";
+  batch.message = `已发现后续作品，准备第 ${batch.index + 1}/${batch.items.length} 首`;
+  return !batch.paused;
+}
+
+export function requireCurrentFormat(batch: Batch): void {
+  if (batch.formatVersion !== CURRENT_BATCH_FORMAT_VERSION) {
+    throw new Error("此队列版本不受支持，请先「清除本地队列」后重新拖入物料文件夹");
+  }
+}
+
+export interface SubmitOpts {
+  automatic: boolean;
+  useSaveToList: boolean;
+  musicName: string;
+}
+
+export interface BatchDriver {
+  save: (batch: Batch) => Promise<void>;
+  freshPage: () => Promise<void>;
+  navigate: () => void;
+  fill: (item: PublishQueueItem) => Promise<void>;
+  submit: (opts: SubmitOpts) => Promise<void>;
+}
+
+/** 仅允许操作者显式核实未提交后重填当前首，避免不确定结果被自动重试。 */
+export function prepareCurrentRetry(batch: Batch): void {
+  if (!batch.paused || !["filling", "review", "submitting"].includes(batch.phase)) {
+    throw new Error("请先暂停当前任务再重新填写");
+  }
+  const item = batch.items[batch.index];
+  if (!item || item.status === "submitted") throw new Error("已提交的作品不能重新填写");
+  item.status = "pending";
+  batch.phase = "ready";
+  batch.message = "已确认当前首尚未提交，准备重新填写";
+}
+
+/** 单页拥有单一执行器；离开页面或点击提交前必须先持久化状态。 */
+export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortSignal): Promise<void> {
+  const save = () => driver.save(batch);
+  const check = () => signal.throwIfAborted();
+  try {
+    check();
+    if (batch.paused || batch.phase === "done" || batch.phase === "waiting") return;
+    const item = batch.items[batch.index];
+    if (!item) throw new Error("队列当前位置无效");
+
+    if (batch.phase === "ready") {
+      batch.phase = "navigating";
+      batch.message = `准备第 ${batch.index + 1}/${batch.items.length} 首`;
+      await save();
+      check();
+      driver.navigate();
+      return;
+    }
+
+    if (batch.phase === "navigating") {
+      await driver.freshPage();
+      check();
+      batch.phase = "filling";
+      item.status = "running";
+      batch.message = `填写第 ${batch.index + 1}/${batch.items.length} 首：${item.job.musicName}`;
+      await save();
+      check();
+      await driver.fill(item);
+      check();
+      batch.phase = "review";
+      item.status = "review";
+      batch.message = batch.autoSubmit
+        ? "填写与上传完成，准备提交"
+        : "填写与上传完成，等待你在网页点击提交，成功后自动继续";
+      await save();
+    } else if (batch.phase === "filling" || batch.phase === "submitting") {
+      throw new Error("上次操作被刷新或关闭中断，请先核对平台结果；不会自动重复上传或提交");
+    }
+
+    check();
+    if (batch.phase === "review") {
+      if (batch.autoSubmit) {
+        batch.phase = "submitting";
+        await save();
+      }
+      check();
+      const useSaveToList =
+        batch.finishToList && batch.scanComplete !== false && batch.index === batch.items.length - 1;
+      await driver.submit({
+        automatic: batch.autoSubmit,
+        useSaveToList,
+        musicName: item.job.musicName,
+      });
+      item.status = "submitted";
+      batch.index++;
+      batch.phase = batch.scanComplete === false
+        ? "waiting"
+        : batch.index === batch.items.length ? "done" : "ready";
+      batch.message = batch.phase === "done"
+        ? batchCompletionMessage(batch)
+        : batch.phase === "waiting"
+          ? "已完成当前已识别作品，等待后续项目扫描…"
+          : `已提交 ${batch.index}/${batch.items.length} 首`;
+      if (signal.aborted) batch.paused = true;
+      await save();
+      if (batch.phase === "ready" && !batch.paused) {
+        batch.phase = "navigating";
+        await save();
+        check();
+        driver.navigate();
+      }
+    }
+  } catch (error) {
+    if (error instanceof DuplicateCompositionError &&
+      ["filling", "review", "submitting"].includes(batch.phase) && !signal.aborted) {
+      batch.items[batch.index]!.status = "skipped";
+      batch.index++;
+      batch.phase = batch.scanComplete === false
+        ? "waiting"
+        : batch.index === batch.items.length ? "done" : "navigating";
+      batch.message = batch.phase === "done"
+        ? batchCompletionMessage(batch)
+        : batch.phase === "waiting"
+          ? "已处理当前已识别作品，等待后续项目扫描…"
+          : `作品已存在，已跳过，准备第 ${batch.index + 1}/${batch.items.length} 首`;
+      await save();
+      if (batch.phase === "navigating" && !signal.aborted && !batch.paused) driver.navigate();
+      return;
+    }
+
+    batch.paused = true;
+    batch.message = signal.aborted
+      ? signal.reason instanceof Error ? signal.reason.message : "已暂停；当前页面及进度保留"
+      : (error as Error).message;
+    if (batch.phase === "filling") {
+      const item = batch.items[batch.index];
+      if (item) item.status = "failed";
+    }
+    await save();
+  }
+}
+
+export function validateBatch(items: PublishQueueItem[]): void {
+  if (!items.length) throw new Error("没有找到可上传的音频文件（仅支持 mp3/wav）");
+  for (const item of items) {
+    const job = item.job;
+    const problems: string[] = [];
+
+    const musicName = job.musicName.trim();
+    if (!musicName) problems.push("歌曲名称");
+    else if (musicName.length > MAX_FIELD_LEN) problems.push(`歌曲名称超过${MAX_FIELD_LEN}字`);
+
+    const actor = job.actor.trim();
+    if (!actor) problems.push("歌手名");
+    else if (actor.length > MAX_FIELD_LEN) problems.push(`歌手名超过${MAX_FIELD_LEN}字`);
+
+    if (job.uploadType !== "曲作品") {
+      const lyricist = job.lyricist.trim();
+      if (!lyricist) problems.push("词作者");
+      else if (lyricist.length > MAX_FIELD_LEN) problems.push(`词作者超过${MAX_FIELD_LEN}字`);
+    }
+
+    if (job.uploadType !== "词作品") {
+      const composer = job.composer.trim();
+      if (!composer) problems.push("曲作者");
+      else if (composer.length > MAX_FIELD_LEN) problems.push(`曲作者超过${MAX_FIELD_LEN}字`);
+    }
+
+    const screenshot = job.screenshotFileIndex >= 0 ? item.files[job.screenshotFileIndex] : undefined;
+    if (!screenshot || !job.screenshotFile) {
+      problems.push("播放器截图（不可使用封面图）");
+    } else if (!IMG_EXT.test(screenshot.name)) {
+      problems.push("播放器截图格式需为 jpg/jpeg/png");
+    } else if (screenshot.size <= 0) {
+      problems.push("播放器截图文件为空");
+    } else if (screenshot.size > MAX_IMAGE_BYTES) {
+      problems.push("播放器截图超过10MB");
+    }
+
+    const audio = job.audioFileIndex >= 0 ? item.files[job.audioFileIndex] : undefined;
+    if (!audio || !job.audioFile) {
+      problems.push("音频文件");
+    } else if (!AUDIO_EXT.test(audio.name)) {
+      problems.push("音频格式需为 mp3/wav");
+    } else if (audio.size <= 0) {
+      problems.push("音频文件为空");
+    } else if (audio.size > MAX_AUDIO_BYTES) {
+      problems.push("音频超过100MB");
+    }
+
+    const lyric = job.lyricFileIndex >= 0 ? item.files[job.lyricFileIndex] : undefined;
+    if (!lyric || !job.lyricFile) {
+      problems.push("歌词文件");
+    } else if (!LYRIC_EXT.test(lyric.name)) {
+      problems.push("歌词格式需为 txt/lrc/krc");
+    } else if (lyric.size <= 0) {
+      problems.push("歌词文件为空");
+    } else if (lyric.size > MAX_LYRIC_BYTES) {
+      problems.push("歌词文件超过500KB");
+    }
+
+    if (problems.length) {
+      throw new Error(`${job.musicName || item.dirName} 校验未通过：${problems.join("、")}`);
+    }
+  }
+}

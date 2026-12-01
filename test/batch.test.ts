@@ -1,0 +1,176 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CURRENT_BATCH_FORMAT_VERSION,
+  DuplicateCompositionError,
+  canAppendImport,
+  prepareCurrentRetry,
+  releaseWaitingBatch,
+  requireCurrentFormat,
+  runBatch,
+} from "../src/lib/batch.ts";
+import type { Batch, BatchDriver, SubmitOpts } from "../src/lib/batch.ts";
+import { parseBatchJobs } from "../src/lib/parseJob.ts";
+
+function makeBatch(automatic = true, finishToList = false): Batch {
+  const items = ["甲", "乙"].flatMap((name) => {
+    const dir = `物料/歌手A-${name}`;
+    const lyricText = `词：作者A\n曲：作者B\n歌词内容 ${name}`;
+    const files = [
+      Object.assign(new File(["wav"], `${name}.wav`), {}),
+      new File(["png"], `${name}.png`),
+      new File([lyricText], `${name}.txt`),
+    ];
+    for (const file of files) {
+      Object.defineProperty(file, "webkitRelativePath", { value: `${dir}/${file.name}`, configurable: true });
+    }
+    return parseBatchJobs({
+      files,
+      textByRelPath: { [`${dir}/${name}.txt`]: lyricText },
+    });
+  });
+  return {
+    formatVersion: CURRENT_BATCH_FORMAT_VERSION,
+    items,
+    index: 0,
+    phase: "ready",
+    paused: false,
+    autoSubmit: automatic,
+    finishToList,
+    message: "",
+    scanComplete: true,
+  };
+}
+
+function makeDriver(batch: Batch) {
+  const events: string[] = [];
+  const submits: SubmitOpts[] = [];
+  const port: BatchDriver = {
+    save: async (value) => {
+      events.push(`save:${value.phase}:${value.index}`);
+    },
+    navigate: () => {
+      events.push("navigate");
+    },
+    freshPage: async () => {
+      events.push("fresh");
+    },
+    fill: async (item) => {
+      events.push(`fill:${item.job.musicName}`);
+    },
+    submit: async (opts) => {
+      submits.push(opts);
+      events.push(`submit:${opts.automatic}:${opts.useSaveToList}`);
+    },
+  };
+  return { events, submits, port, signal: new AbortController().signal, batch };
+}
+
+test("自动批量发布两首：提交前先持久化状态，末首遵循 finishToList", async () => {
+  const b = makeBatch(true, true);
+  const { events, submits, port, signal } = makeDriver(b);
+
+  await runBatch(b, port, signal);
+  assert.deepEqual(events, ["save:navigating:0", "navigate"]);
+
+  await runBatch(b, port, signal);
+  assert.equal(b.index, 1);
+  assert.equal(b.phase, "navigating");
+  assert.equal(b.items[0]?.status, "submitted");
+  assert.equal(submits[0]?.useSaveToList, false);
+
+  await runBatch(b, port, signal);
+  assert.equal(b.phase, "done");
+  assert.ok(b.items.every((item) => item.status === "submitted"));
+  assert.equal(submits[1]?.useSaveToList, true);
+  assert.ok(events.indexOf("save:submitting:0") < events.indexOf("submit:true:false"));
+});
+
+test("重复作品自动跳过并继续下一首，末首重复时不触发提交且完成队列", async () => {
+  const b = makeBatch(true);
+  b.phase = "navigating";
+  const { events, port, signal } = makeDriver(b);
+  port.submit = async () => {
+    throw new DuplicateCompositionError("该歌曲已存在，请勿重复上传");
+  };
+
+  await runBatch(b, port, signal);
+  assert.equal(b.index, 1);
+  assert.equal(b.paused, false);
+  assert.equal(b.items[0]?.status, "skipped");
+  assert.deepEqual(events.slice(-2), ["save:navigating:1", "navigate"]);
+
+  await runBatch(b, port, signal);
+  assert.equal(b.phase, "done");
+  assert.ok(b.items.every((item) => item.status === "skipped"));
+  assert.match(b.message, /已提交 0 首，重复跳过 2 首/);
+});
+
+test("填写或上传失败立即暂停，绝不触发提交", async () => {
+  const b = makeBatch(true);
+  b.phase = "navigating";
+  const { events, port, signal } = makeDriver(b);
+  port.fill = async () => {
+    throw new Error("音频上传失败：检查不通过");
+  };
+
+  await runBatch(b, port, signal);
+  assert.equal(b.paused, true);
+  assert.equal(b.index, 0);
+  assert.equal(b.items[0]?.status, "failed");
+  assert.equal(b.message, "音频上传失败：检查不通过");
+  assert.ok(!events.some((e) => e.startsWith("submit:") || e === "navigate"));
+});
+
+test("人工提交模式等待用户点击后再继续下一首", async () => {
+  const b = makeBatch(false);
+  b.phase = "navigating";
+  const { port, signal } = makeDriver(b);
+  let resolveSubmit!: () => void;
+  port.submit = async (opts) => {
+    assert.equal(opts.automatic, false);
+    await new Promise<void>((resolve) => {
+      resolveSubmit = resolve;
+    });
+  };
+  const running = runBatch(b, port, signal);
+  while (!resolveSubmit) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(b.phase, "review");
+  assert.equal(b.index, 0);
+  resolveSubmit();
+  await running;
+  assert.equal(b.index, 1);
+  assert.equal(b.phase, "navigating");
+});
+
+test("中断恢复与流式扫描等待栅栏工作正常", async () => {
+  const b = makeBatch(true, true);
+  b.scanComplete = false;
+  b.phase = "navigating";
+  const { submits, port, signal } = makeDriver(b);
+
+  // 第 1 首完成时因为仍在扫描，不应点保存至列表，并进入 waiting
+  await runBatch(b, port, signal);
+  b.phase = "navigating";
+  await runBatch(b, port, signal);
+  assert.equal(b.phase, "waiting");
+  assert.equal(submits[1]?.useSaveToList, false);
+
+  // 追加新项并释放 waiting
+  b.items.push({ ...b.items[0]!, id: "item-3", status: "pending" });
+  assert.equal(canAppendImport(b), true);
+  assert.equal(releaseWaitingBatch(b), true);
+  assert.equal(b.phase, "navigating");
+
+  // 中断保护与重填
+  b.phase = "submitting";
+  await runBatch(b, port, signal);
+  assert.equal(b.paused, true);
+  assert.match(b.message, /上次操作被刷新或关闭中断/);
+  prepareCurrentRetry(b);
+  assert.equal(b.phase, "ready");
+  assert.equal(b.items[b.index]?.status, "pending");
+
+  assert.doesNotThrow(() => requireCurrentFormat(b));
+  assert.throws(() => requireCurrentFormat({ ...b, formatVersion: 99 }), /不受支持/);
+});

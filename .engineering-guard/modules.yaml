@@ -1,0 +1,114 @@
+schema_version: 1
+modules:
+  project-tooling:
+    paths:
+      - package.json
+      - package-lock.json
+      - tsconfig.json
+      - manifest.json
+      - scripts/**
+    depends_on: []
+    contracts:
+      - mv3-manifest
+      - esbuild-bundle
+    criticality: high
+
+  domain:
+    paths:
+      - src/lib/**
+    depends_on: []
+    public_api_paths:
+      - src/lib/types.ts
+      - src/lib/version.ts
+      - src/lib/parseJob.ts
+      - src/lib/batch.ts
+    contracts:
+      - composition-job
+      - folder-parser
+      - batch-queue-state-machine
+    criticality: high
+
+  platform-contract:
+    paths:
+      - src/content/sitemap.ts
+    depends_on:
+      - domain
+    public_api_paths:
+      - src/content/sitemap.ts
+    contracts:
+      - kuaishou-selectors
+      - kuaishou-upload-apis
+      - diag-events
+    criticality: high
+
+  diagnostics:
+    paths:
+      - src/content/diagnostics.ts
+    depends_on:
+      - domain
+      - platform-contract
+    public_api_paths:
+      - src/content/diagnostics.ts
+    contracts:
+      - structured-error-diagnostics
+      - xhr-trace-buffer
+    criticality: high
+
+  platform-driver:
+    paths:
+      - src/content/probe.ts
+      - src/content/submission-observer.ts
+      - src/content/publish.ts
+      - src/content/batch-page.ts
+    depends_on:
+      - domain
+      - platform-contract
+      - diagnostics
+    public_api_paths:
+      - src/content/probe.ts
+      - src/content/publish.ts
+      - src/content/batch-page.ts
+    contracts:
+      - upload-form-driver
+      - main-world-xhr-observer
+      - submit-state-verification
+    criticality: high
+
+  storage-runtime:
+    paths:
+      - src/content/memory.ts
+      - src/content/drop-files.ts
+      - src/content/batch-store.ts
+      - src/content/batch-controller.ts
+    depends_on:
+      - domain
+      - platform-contract
+      - diagnostics
+      - platform-driver
+    public_api_paths:
+      - src/content/batch-controller.ts
+      - src/content/memory.ts
+    contracts:
+      - indexeddb-batch-persistence
+      - chrome-storage-memory
+    criticality: high
+
+  extension-ui:
+    paths:
+      - src/background.ts
+      - src/content/main.ts
+      - src/content/sidebar.ts
+      - src/content/publish-panel.ts
+      - src/content/content.css
+    depends_on:
+      - domain
+      - platform-contract
+      - diagnostics
+      - platform-driver
+      - storage-runtime
+    public_api_paths:
+      - src/content/sidebar.ts
+      - src/content/publish-panel.ts
+    contracts:
+      - mv3-sidebar-panel
+    criticality: normal
