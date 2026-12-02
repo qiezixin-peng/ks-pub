@@ -13,6 +13,7 @@ import {
   partitionBatchProjects,
   pickLyricFile,
   pickPlayerScreenshot,
+  resolveSongAndActor,
   stemName,
 } from "../src/lib/parseJob.ts";
 import { validateBatch } from "../src/lib/batch.ts";
@@ -267,4 +268,72 @@ test("macOS NFD 文件名、AppleDouble ._ 文件、en-dash、UTF-16 BOM 与 CR 
     fp("【快手】物料/姜南溪-夜曲/笔记.txt", ""),
   ]);
   assert.deepEqual(stubs, ["【快手】物料/姜南溪-夜曲/.夜曲.wav.icloud"]);
+});
+
+test("resolveSongAndActor 与 parseBatchJobs 剥离音频歌手前缀并保留歌名连字符与点号歌手名", () => {
+  assert.deepEqual(
+    resolveSongAndActor("半块冰糖-回忆是一本乱码的书", "半块冰糖-回忆是一本乱码的书", ["回忆是一本乱码的书"]),
+    { songName: "回忆是一本乱码的书", actor: "半块冰糖" },
+  );
+  assert.deepEqual(
+    resolveSongAndActor("晚安.wav-Mist-Riding Sampan", "晚安.wav-Mist-Riding Sampan", ["Mist-Riding Sampan"]),
+    { songName: "Mist-Riding Sampan", actor: "晚安.wav" },
+  );
+  assert.deepEqual(
+    resolveSongAndActor("姜南溪-夜-未央", "夜-未央", ["夜-未央"]),
+    { songName: "夜-未央", actor: "姜南溪" },
+  );
+  assert.deepEqual(
+    resolveSongAndActor("待上传", "半块冰糖-回忆是一本乱码的书", ["回忆是一本乱码的书"]),
+    { songName: "回忆是一本乱码的书", actor: "半块冰糖" },
+  );
+
+  const lrcText = "作曲：听见极光/L\n作词：听见极光/乐酉\n正文歌词";
+  const items = parseBatchJobs({
+    files: [
+      fp("物料/半块冰糖-回忆是一本乱码的书/半块冰糖-回忆是一本乱码的书.mp3", "mp3"),
+      fp("物料/半块冰糖-回忆是一本乱码的书/半块冰糖-回忆是一本乱码的书.txt", lrcText),
+      fp("物料/半块冰糖-回忆是一本乱码的书/回忆是一本乱码的书.png", "png"),
+      fp("物料/半块冰糖-回忆是一本乱码的书/封面.jpg", "cover"),
+      fp("物料/晚安.wav-Mist-Riding Sampan/晚安.wav-Mist-Riding Sampan.mp3", "mp3-2"),
+      fp("物料/晚安.wav-Mist-Riding Sampan/晚安.wav-Mist-Riding Sampan.txt", lrcText),
+      fp("物料/晚安.wav-Mist-Riding Sampan/Mist-Riding Sampan.png", "png-2"),
+      fp("物料/晚安.wav-Mist-Riding Sampan/封面.jpg", "cover-2"),
+      fp("物料/姜南溪-多版本/姜南溪-夜-未央.mp3", "mp3-3"),
+      fp("物料/姜南溪-多版本/姜南溪-夜-未央（0.8x）.mp3", "mp3-4"),
+      fp("物料/姜南溪-多版本/姜南溪-夜-未央.txt", lrcText),
+      fp("物料/姜南溪-多版本/姜南溪-夜-未央（0.8x）.txt", lrcText),
+      fp("物料/姜南溪-多版本/夜-未央.png", "png-3"),
+      fp("物料/姜南溪-多版本/夜-未央（0.8x）.png", "png-4"),
+    ],
+    textByRelPath: {
+      "物料/半块冰糖-回忆是一本乱码的书/半块冰糖-回忆是一本乱码的书.txt": lrcText,
+      "物料/晚安.wav-Mist-Riding Sampan/晚安.wav-Mist-Riding Sampan.txt": lrcText,
+      "物料/姜南溪-多版本/姜南溪-夜-未央.txt": lrcText,
+      "物料/姜南溪-多版本/姜南溪-夜-未央（0.8x）.txt": lrcText,
+    },
+  });
+  assert.equal(items.length, 4);
+  validateBatch(items);
+
+  const byAudio = new Map(items.map((item) => [item.job.audioFile, item.job]));
+  const bingtang = byAudio.get("半块冰糖-回忆是一本乱码的书.mp3")!;
+  assert.equal(bingtang.musicName, "回忆是一本乱码的书");
+  assert.equal(bingtang.actor, "半块冰糖");
+  assert.equal(bingtang.screenshotFile, "回忆是一本乱码的书.png");
+
+  const mist = byAudio.get("晚安.wav-Mist-Riding Sampan.mp3")!;
+  assert.equal(mist.musicName, "Mist-Riding Sampan");
+  assert.equal(mist.actor, "晚安.wav");
+  assert.equal(mist.screenshotFile, "Mist-Riding Sampan.png");
+
+  const orig = byAudio.get("姜南溪-夜-未央.mp3")!;
+  assert.equal(orig.musicName, "夜-未央");
+  assert.equal(orig.actor, "姜南溪");
+  assert.equal(orig.lyricFile, "姜南溪-夜-未央.txt");
+
+  const slow = byAudio.get("姜南溪-夜-未央（0.8x）.mp3")!;
+  assert.equal(slow.musicName, "夜-未央（0.8x）");
+  assert.equal(slow.actor, "姜南溪");
+  assert.equal(slow.lyricFile, "姜南溪-夜-未央（0.8x）.txt");
 });

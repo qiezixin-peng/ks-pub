@@ -82,12 +82,55 @@ export function parseCredits(text: string): { lyricist: string | null; composer:
   return { lyricist, composer };
 }
 
-/** 去掉扩展名及变速/版本后缀，用于匹配原曲与变速版或截图/歌词配对。 */
-export function stemName(fileName: string): string {
-  return stripExt(fileName)
+/** 仅剥离变速/版本后缀，不误伤名字中的点号（如歌手名「晚安.wav」）。 */
+function stripTempoSuffix(text: string): string {
+  return normalizeUnicode(text)
     .replace(/[（(][^（）()]*(?:版|\d+(?:\.\d+)?x|倍速|speed)[^（）()]*[）)]/gi, "")
     .replace(/[\s_-]*(?:加速版|降速版|减速版|加快速度|减慢速度|慢速|慢版|快版|加速|降速|减速|\d+(?:\.\d+)?x|speed\s*(?:up|down))\s*$/gi, "")
     .trim();
+}
+
+/** 去掉扩展名及变速/版本后缀，用于匹配原曲与变速版或截图/歌词配对。 */
+export function stemName(fileName: string): string {
+  return stripTempoSuffix(stripExt(fileName));
+}
+
+function findDashPositions(text: string): number[] {
+  const positions: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (DASH_RE.test(text[i]!)) positions.push(i);
+  }
+  return positions;
+}
+
+function matchDashSide(
+  text: string,
+  targets: string[],
+): { left: string; right: string; matchedSide: "left" | "right" } | null {
+  const dashPositions = findDashPositions(text);
+  if (!dashPositions.length) return null;
+
+  const normalized = targets.map(t => normalizeUnicode(t).trim()).filter(Boolean);
+  const exactSet = new Set(normalized.map(t => t.toLocaleLowerCase()));
+  const stemSet = new Set(normalized.map(t => stripTempoSuffix(t).toLocaleLowerCase()).filter(Boolean));
+
+  const tryMatch = (useStem: boolean) => {
+    const set = useStem ? stemSet : exactSet;
+    const norm = (s: string) => (useStem ? stripTempoSuffix(s) : s).toLocaleLowerCase();
+    for (const pos of dashPositions) {
+      const left = text.slice(0, pos).trim();
+      const right = text.slice(pos + 1).trim();
+      if (left && set.has(norm(right))) return { left, right, matchedSide: "right" as const };
+    }
+    for (const pos of dashPositions) {
+      const left = text.slice(0, pos).trim();
+      const right = text.slice(pos + 1).trim();
+      if (right && set.has(norm(left))) return { left, right, matchedSide: "left" as const };
+    }
+    return null;
+  };
+
+  return tryMatch(false) ?? tryMatch(true);
 }
 
 /**
@@ -96,46 +139,93 @@ export function stemName(fileName: string): string {
  */
 export function extractSingerFromDir(dirName: string, songName: string): string {
   const dir = normalizeUnicode(dirName).trim();
-  const song = normalizeUnicode(songName).trim();
-  if (!dir) return "";
-
-  const dashPositions: number[] = [];
-  for (let i = 0; i < dir.length; i++) {
-    if (DASH_RE.test(dir[i]!)) dashPositions.push(i);
-  }
+  const dashPositions = findDashPositions(dir);
   if (!dashPositions.length) return "";
 
-  const songLower = song.toLocaleLowerCase();
-  const songStem = stemName(song).toLocaleLowerCase();
-
-  if (songLower) {
-    for (const pos of dashPositions) {
-      const left = dir.slice(0, pos).trim();
-      const right = dir.slice(pos + 1).trim();
-      if (right.toLocaleLowerCase() === songLower && left) return left;
-    }
-    for (const pos of dashPositions) {
-      const left = dir.slice(0, pos).trim();
-      const right = dir.slice(pos + 1).trim();
-      if (left.toLocaleLowerCase() === songLower && right) return right;
-    }
-  }
-
-  if (songStem) {
-    for (const pos of dashPositions) {
-      const left = dir.slice(0, pos).trim();
-      const right = dir.slice(pos + 1).trim();
-      if (stemName(right).toLocaleLowerCase() === songStem && left) return left;
-    }
-    for (const pos of dashPositions) {
-      const left = dir.slice(0, pos).trim();
-      const right = dir.slice(pos + 1).trim();
-      if (stemName(left).toLocaleLowerCase() === songStem && right) return right;
-    }
-  }
+  const matched = matchDashSide(dir, [songName]);
+  if (matched) return matched.matchedSide === "right" ? matched.left : matched.right;
 
   // 快手物料默认命名习惯为「歌手-歌名」：回退取首个分隔符左侧。
   return dir.slice(0, dashPositions[0]!).trim();
+}
+
+/** 联合文件夹名、音频文件名与非封面截图文件名解析歌名与歌手，兼容「歌手-歌名.mp3」命名。 */
+export function resolveSongAndActor(
+  dirName: string,
+  rawAudioName: string,
+  hintSongStems: string[] = [],
+): { songName: string; actor: string } {
+  const dir = normalizeUnicode(dirName).trim();
+  const raw = normalizeUnicode(rawAudioName).trim();
+  if (!raw) return { songName: "", actor: extractSingerFromDir(dir, "") };
+
+  const dirMatchedRaw = dir ? matchDashSide(dir, [raw]) : null;
+  if (dirMatchedRaw) {
+    return {
+      songName: raw,
+      actor: dirMatchedRaw.matchedSide === "right" ? dirMatchedRaw.left : dirMatchedRaw.right,
+    };
+  }
+
+  let actor = "";
+  if (dir) {
+    const dirMatchedHint = hintSongStems.length ? matchDashSide(dir, hintSongStems) : null;
+    if (dirMatchedHint) {
+      actor = dirMatchedHint.matchedSide === "right" ? dirMatchedHint.left : dirMatchedHint.right;
+    } else {
+      const dirDashes = findDashPositions(dir);
+      if (dirDashes.length) actor = dir.slice(0, dirDashes[0]!).trim();
+    }
+  }
+
+  if (actor) {
+    const rawMatchedActor = matchDashSide(raw, [actor]);
+    if (rawMatchedActor) {
+      return {
+        songName: rawMatchedActor.matchedSide === "left" ? rawMatchedActor.right : rawMatchedActor.left,
+        actor,
+      };
+    }
+    return { songName: raw, actor };
+  }
+
+  const rawDashes = findDashPositions(raw);
+  if (!rawDashes.length) return { songName: raw, actor: "" };
+
+  const rawMatchedHint = matchDashSide(raw, [...(dir ? [dir] : []), ...hintSongStems]);
+  if (rawMatchedHint) {
+    if (dir && rawMatchedHint.left.toLocaleLowerCase() === dir.toLocaleLowerCase()) {
+      return { songName: rawMatchedHint.right, actor: rawMatchedHint.left };
+    }
+    return rawMatchedHint.matchedSide === "right"
+      ? { songName: rawMatchedHint.right, actor: rawMatchedHint.left }
+      : { songName: rawMatchedHint.left, actor: rawMatchedHint.right };
+  }
+
+  const firstDash = rawDashes[0]!;
+  return {
+    actor: raw.slice(0, firstDash).trim(),
+    songName: raw.slice(firstDash + 1).trim() || raw,
+  };
+}
+
+function matchByCandidateNames(
+  candidates: File[],
+  candidateNames: string[],
+): File | undefined {
+  const names = candidateNames.map(n => normalizeUnicode(n).trim()).filter(Boolean);
+  for (const name of names) {
+    const lower = name.toLocaleLowerCase();
+    const exact = candidates.find(file => stripExt(file.name).toLocaleLowerCase() === lower);
+    if (exact) return exact;
+  }
+  for (const name of names) {
+    const stem = stripTempoSuffix(name).toLocaleLowerCase();
+    if (!stem) continue;
+    const byStem = candidates.find(file => stemName(file.name).toLocaleLowerCase() === stem);
+    if (byStem) return byStem;
+  }
+  return undefined;
 }
 
 /** 选出播放器截图：严格排除「封面/cover」图片，优先按歌名精确/词干匹配。 */
@@ -143,21 +233,15 @@ export function pickPlayerScreenshot(
   images: File[],
   songName: string,
   singleAudio: boolean,
+  aliases: string[] = [],
 ): File | undefined {
   const candidates = [...images]
     .filter(file => !COVER_NAME_RE.test(stripExt(file.name)))
     .sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }));
   if (!candidates.length) return undefined;
 
-  const songLower = normalizeUnicode(songName).trim().toLocaleLowerCase();
-  const exact = candidates.find(file => stripExt(file.name).toLocaleLowerCase() === songLower);
-  if (exact) return exact;
-
-  const songStem = stemName(songName).toLocaleLowerCase();
-  if (songStem) {
-    const byStem = candidates.find(file => stemName(file.name).toLocaleLowerCase() === songStem);
-    if (byStem) return byStem;
-  }
+  const matched = matchByCandidateNames(candidates, [songName, ...aliases]);
+  if (matched) return matched;
 
   if (singleAudio) {
     const byHint = candidates.find(file => /截图|播放器|screenshot/i.test(file.name));
@@ -172,21 +256,15 @@ export function pickLyricFile(
   lyrics: File[],
   songName: string,
   singleAudio: boolean,
+  aliases: string[] = [],
 ): File | undefined {
   const candidates = [...lyrics].sort((a, b) =>
     a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }),
   );
   if (!candidates.length) return undefined;
 
-  const songLower = normalizeUnicode(songName).trim().toLocaleLowerCase();
-  const exact = candidates.find(file => stripExt(file.name).toLocaleLowerCase() === songLower);
-  if (exact) return exact;
-
-  const songStem = stemName(songName).toLocaleLowerCase();
-  if (songStem) {
-    const byStem = candidates.find(file => stemName(file.name).toLocaleLowerCase() === songStem);
-    if (byStem) return byStem;
-  }
+  const matched = matchByCandidateNames(candidates, [songName, ...aliases]);
+  if (matched) return matched;
 
   if (singleAudio && candidates.length === 1) return candidates[0];
   return undefined;
@@ -275,14 +353,18 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
 
     const dirName = dirPath === "__root__" ? "" : (dirPath.split("/").at(-1) ?? "");
     const images = groupFiles.filter(file => IMG_EXT.test(file.name));
+    const nonCoverImageStems = images
+      .map(file => stripExt(file.name))
+      .filter(name => !COVER_NAME_RE.test(name));
     const lyrics = groupFiles.filter(file => LYRIC_EXT.test(file.name));
     const singleAudio = audios.length === 1;
 
     for (const audio of audios) {
-      const songName = stripExt(audio.name);
-      const actor = extractSingerFromDir(dirName, songName);
-      const screenshot = pickPlayerScreenshot(images, songName, singleAudio);
-      const lyric = pickLyricFile(lyrics, songName, singleAudio);
+      const rawAudioName = stripExt(audio.name);
+      const { songName, actor } = resolveSongAndActor(dirName, rawAudioName, nonCoverImageStems);
+      const aliases = rawAudioName !== songName ? [rawAudioName] : [];
+      const screenshot = pickPlayerScreenshot(images, songName, singleAudio, aliases);
+      const lyric = pickLyricFile(lyrics, songName, singleAudio, aliases);
       const lyricText = lyric ? (textByRelPath[relPath(lyric)] ?? "") : "";
       const credits = parseCredits(lyricText);
 
