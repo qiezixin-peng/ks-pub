@@ -239,10 +239,9 @@ export function recordDiag(
   events.push(entry);
   if (events.length > MAX_DIAG_ENTRIES) events.shift();
 
+  // 仅向控制台输出 info 并序列化详情：避免 Chrome/Edge 将「已暂停 / 重复作品 / 残留提示忽略」误判为扩展自身报错并在扩展卡片亮起红色「错误」角标。
   const prefix = `[ks-pub][${scope}][${code}] ${msg}`;
-  if (level === "error") console.error(prefix, data ?? "");
-  else if (level === "warn") console.warn(prefix, data ?? "");
-  else console.info(prefix, data ?? "");
+  console.info(prefix, data ? JSON.stringify(data) : "");
 
   syncDiagnostics();
 }

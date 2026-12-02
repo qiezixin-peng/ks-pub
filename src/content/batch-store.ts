@@ -13,7 +13,14 @@ function db(): Promise<IDBDatabase> {
       request.result.createObjectStore("state");
       request.result.createObjectStore("files");
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const connection = request.result;
+      connection.onversionchange = () => {
+        connection.close();
+        database = undefined;
+      };
+      resolve(connection);
+    };
     request.onerror = () => reject(request.error);
   });
 }

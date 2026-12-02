@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ks-pub",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "快手音乐开放平台助手：页内可伸缩侧栏面板，词曲批量上传自动化，零后端",
   "minimum_chrome_version": "111",
   "action": {

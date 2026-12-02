@@ -61,4 +61,20 @@ test("diagnostics 环形缓冲上限、结构化错误码及 sessionStorage 同�
   assert.equal(getDiagSnapshot().xhrTrace.length, 0);
   assert.equal(getDiagSnapshot().lastFailure, null);
   assert.equal(getDiagSnapshot().runtime.errorCode, "");
+
+  // 业务 warn/error 不触发 console.error / console.warn（防止扩展管理页误亮红色错误角标）
+  const origError = console.error;
+  const origWarn = console.warn;
+  let badConsoleCalls = 0;
+  console.error = () => { badConsoleCalls++; };
+  console.warn = () => { badConsoleCalls++; };
+  try {
+    recordDiag("warn", "publish", "STALE_SHOT_ERROR_IGNORED", "忽略残留提示", { test: true });
+    recordError("submit", new KsPubError("ERR_SUBMIT_XHR", "重复提交"));
+    assert.equal(badConsoleCalls, 0);
+  } finally {
+    console.error = origError;
+    console.warn = origWarn;
+    clearDiagnostics();
+  }
 });
