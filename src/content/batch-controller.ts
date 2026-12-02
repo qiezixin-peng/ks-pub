@@ -203,7 +203,11 @@ async function execute(): Promise<void> {
       await runBatch(
         batch,
         {
-          save,
+          save: async (next) => {
+            markProgress();
+            await save(next);
+            markProgress();
+          },
           navigate: navigateToUploadPage,
           freshPage: () => waitForFreshUploadPage(signal),
           fill: async (item) => {

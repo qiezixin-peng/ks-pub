@@ -1,6 +1,6 @@
-import { CURRENT_BATCH_FORMAT_VERSION, canAppendImport } from "../lib/batch";
+import { CURRENT_BATCH_FORMAT_VERSION, canAppendImport, validateBatch } from "../lib/batch";
 import { applyRelativePaths, findICloudMaterialStubs, parseBatchJobs, partitionBatchProjects, relPath } from "../lib/parseJob";
-import type { PublishQueueStatus, UploadType } from "../lib/types";
+import type { PublishQueueItem, UploadType } from "../lib/types";
 import { APP_VERSION } from "../lib/version";
 import {
   appendBatchItems, busy, currentBatch, discardBatch, finishBatchScan, humanAction,
@@ -15,6 +15,7 @@ import {
   readMemory, rememberSafely, writeMemory,
 } from "./memory";
 import { probePage } from "./probe";
+import { createQueueListRenderer } from "./queue-list";
 import { PANEL_ROOT_ID, SEL_AUDIO_ITEM, SEL_FORM, SEL_IMG_PREVIEW, SEL_LYRIC_NAME } from "./sitemap";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -27,15 +28,6 @@ function el<K extends keyof HTMLElementTagNameMap>(
   if (text) node.textContent = text;
   return node;
 }
-
-const STATUS_LABEL: Record<PublishQueueStatus, string> = {
-  pending: "待处理",
-  running: "上传中",
-  review: "待提交",
-  failed: "需处理",
-  submitted: "已提交",
-  skipped: "重复，已跳过",
-};
 
 export function buildPublishPanel(body: HTMLElement): void {
   body.textContent = "";
@@ -133,6 +125,11 @@ export function buildPublishPanel(body: HTMLElement): void {
   humanNotice.setAttribute("aria-live", "polite");
 
   const errors = el("div", "ks-pub-logline err");
+  const skippedReport = el("details", "ks-pub-section ks-pub-skipped");
+  const skippedSummary = el("summary", "", "");
+  const skippedList = el("div", "ks-pub-skipped-list");
+  skippedReport.append(skippedSummary, skippedList);
+  skippedReport.hidden = true;
   const controls = el("div", "ks-pub-actions");
   const recover = el("div", "ks-pub-recover");
   const pause = el("button", "ks-pub-run", "暂停");
@@ -162,8 +159,8 @@ export function buildPublishPanel(body: HTMLElement): void {
   let localError = "";
   let importStage = "";
   let importing = false;
-  let expandedId = "";
-  let signature = "";
+  let skippedFailures: string[] = [];
+  const queueList = createQueueListRenderer(queue);
 
   const blockedMessage = () =>
     currentBatch?.paused && ["filling", "review", "submitting"].includes(currentBatch.phase)
@@ -226,42 +223,15 @@ export function buildPublishPanel(body: HTMLElement): void {
       pause.disabled = retry.disabled = confirmed.disabled = true;
     }
 
-    const nextSignature = JSON.stringify(batch?.items.map((item) => [item.id, item.status]) ?? []);
-    if (signature !== nextSignature) {
-      signature = nextSignature;
-      queue.textContent = "";
-      for (const [index, item] of (batch?.items ?? []).entries()) {
-        const details = el("details", "ks-pub-song");
-        details.open = item.id === expandedId;
-        const summary = el(
-          "summary",
-          "ks-pub-song-summary",
-          `${index + 1}. ${item.job.musicName} · ${item.job.actor}`,
-        );
-        summary.append(el("span", `ks-pub-badge ${item.status}`, STATUS_LABEL[item.status]));
-        details.append(summary);
-
-        const rows: Array<[string, string]> = [
-          ["上传类型", item.job.uploadType],
-          ["歌曲名称", item.job.musicName],
-          ["歌手名", item.job.actor],
-          ["词作者", item.job.lyricist || "（留空）"],
-          ["曲作者", item.job.composer || "（留空）"],
-          ["录音录像创作者", "留空不填"],
-          ["播放器截图", item.job.screenshotFile],
-          ["音频", item.job.audioFile],
-          ["歌词文件", `${item.job.lyricFile}（${item.job.lyricCharCount} 字符）`],
-          ["跳过字段", "曲谱、权利证明"],
-        ];
-        for (const [label, value] of rows) {
-          details.append(el("div", "ks-pub-kv", `${label}：${value}`));
-        }
-        details.addEventListener("toggle", () => {
-          if (details.open) expandedId = item.id;
-        });
-        queue.append(details);
-      }
+    skippedReport.hidden = !skippedFailures.length;
+    if (skippedFailures.length) {
+      const okCount = batch?.items.length ?? 0;
+      skippedSummary.textContent = okCount
+        ? `已跳过 ${skippedFailures.length} 个未通过校验的文件夹（其余 ${okCount} 首正常队列中）· 查看明细`
+        : `未通过校验的文件夹明细（共 ${skippedFailures.length} 个）`;
     }
+
+    queueList.sync(batch?.items ?? []);
 
     if (technical.open) {
       logBox.textContent = logs.map((line) => `${line.ok ? "✓" : "✗"} ${line.step} · ${line.msg}`).join("\n");
@@ -291,7 +261,13 @@ export function buildPublishPanel(body: HTMLElement): void {
   pause.onclick = () => action(currentBatch?.paused ? resumeBatch : pauseBatch);
   retry.onclick = () => action(retryCurrent);
   confirmed.onclick = () => action(confirmSubmitted);
-  clear.onclick = () => action(discardBatch);
+  clear.onclick = () =>
+    action(async () => {
+      await discardBatch();
+      skippedFailures = [];
+      skippedList.textContent = "";
+      skippedReport.open = false;
+    });
 
   async function importFiles(readFiles: () => Promise<File[]>): Promise<void> {
     const appendable = canAppendImport(currentBatch);
@@ -302,6 +278,9 @@ export function buildPublishPanel(body: HTMLElement): void {
       return;
     }
     localError = "";
+    skippedFailures = [];
+    skippedList.textContent = "";
+    skippedReport.open = false;
     try {
       await assertExtensionContext();
     } catch (error) {
@@ -328,46 +307,70 @@ export function buildPublishPanel(body: HTMLElement): void {
       }
       if (!projects.length) throw new Error("没有找到音频文件（支持 mp3/wav）");
 
+      const IMPORT_CHUNK_SIZE = 10;
       let started = false;
       let recognized = 0;
+      let lastStageAt = 0;
+      const pendingAdditions: PublishQueueItem[] = [];
       const failures: string[] = [];
+
+      const flushAdditions = async () => {
+        if (!pendingAdditions.length) return;
+        const batchChunk = pendingAdditions.splice(0, pendingAdditions.length);
+        await appendBatchItems(batchChunk);
+      };
 
       try {
         for (const [projectIndex, projectFiles] of projects.entries()) {
           if (projectIndex > 0) await yieldScanTurn();
           await assertExtensionContext();
-          importStage = `正在扫描项目 ${projectIndex + 1}/${projects.length}；已加入 ${recognized} 首…`;
-          render();
+          const now = Date.now();
+          if (projectIndex === 0 || now - lastStageAt >= 120) {
+            lastStageAt = now;
+            importStage = `正在扫描项目 ${projectIndex + 1}/${projects.length}；已加入 ${recognized} 首…`;
+            status.textContent = importStage;
+          }
 
+          let items: PublishQueueItem[] = [];
           try {
-            const items = parseBatchJobs({
+            items = parseBatchJobs({
               files: projectFiles,
               textByRelPath: await readLyricTexts(projectFiles),
               uploadType: uploadType.value as UploadType,
             });
-            if (!items.length) continue;
-            if (!started) {
-              await startBatch(items, autoSubmit.checked, finishToList.checked, false);
-              started = true;
-            } else {
-              await appendBatchItems(items);
-            }
-            recognized += items.length;
+            if (items.length) validateBatch(items);
           } catch (error) {
             if (isExtensionContextInvalidated(error)) throw error;
-            const name =
-              relPath(projectFiles[0] ?? new File([], "未知项目")).split("/").slice(-2, -1)[0] ??
-              "未知项目";
+            const name = relPath(projectFiles[0] ?? new File([], "未知项目")).split("/").slice(-2, -1)[0] ?? "未知项目";
             failures.push(`${name}：${(error as Error).message}`);
+            continue;
+          }
+          if (!items.length) continue;
+
+          if (!started) {
+            await startBatch(items, autoSubmit.checked, finishToList.checked, false);
+            started = true;
+            recognized += items.length;
+            render();
+          } else {
+            pendingAdditions.push(...items);
+            recognized += items.length;
+            if (pendingAdditions.length >= IMPORT_CHUNK_SIZE) await flushAdditions();
           }
         }
+        await flushAdditions();
       } finally {
         if (started) await finishBatchScan();
       }
 
-      if (!started) throw new Error(failures.join("；") || "没有识别到可上传作品");
       if (failures.length) {
-        localError = `以下项目未加入队列，其余项目继续上传：${failures.join("；")}`;
+        skippedFailures = failures;
+        const frag = document.createDocumentFragment();
+        for (const msg of failures) frag.append(el("div", "", `• ${msg}`));
+        skippedList.append(frag);
+      }
+      if (!recognized) {
+        throw new Error(failures.length ? `共有 ${failures.length} 个文件夹未通过校验，请展开下方明细查看原因` : "没有识别到可上传作品");
       }
     } catch (error) {
       importing = false;
@@ -483,7 +486,7 @@ export function buildPublishPanel(body: HTMLElement): void {
   const fixed = el("div", "ks-pub-fixed-top");
   fixed.append(drop, summaryCard);
   const scrolling = el("div", "ks-pub-scroll-content");
-  scrolling.append(queue, options, technical);
+  scrolling.append(skippedReport, queue, options, technical);
   body.append(fixed, scrolling);
 
   subscribe(render);

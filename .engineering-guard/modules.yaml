@@ -98,6 +98,7 @@ modules:
       - src/background.ts
       - src/content/main.ts
       - src/content/sidebar.ts
+      - src/content/queue-list.ts
       - src/content/publish-panel.ts
       - src/content/content.css
     depends_on:
