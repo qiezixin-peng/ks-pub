@@ -20,6 +20,7 @@ export interface RunOpts {
   onStep?: (step: PublishStep) => void;
   onProgress?: (detail: string) => void;
   signal?: AbortSignal;
+  manualIssues?: string[];
 }
 
 interface UploadEventData {
@@ -32,35 +33,27 @@ interface UploadEventData {
 }
 
 function visible(element: Element | null): element is HTMLElement {
-  return (
-    element instanceof HTMLElement &&
-    element.getClientRects().length > 0 &&
-    getComputedStyle(element).visibility !== "hidden" &&
-    !element.closest(`#${PANEL_ROOT_ID}`)
-  );
+  return element instanceof HTMLElement && element.getClientRects().length > 0 &&
+    getComputedStyle(element).visibility !== "hidden" && !element.closest(`#${PANEL_ROOT_ID}`);
 }
 
-function isOnUploadPage(): boolean {
-  return location.hash.includes("/work/composition/upload");
-}
+function isOnUploadPage(): boolean { return location.hash.includes("/work/composition/upload"); }
 
 function normalizeLabel(text: string | null | undefined): string {
   return (text ?? "").replace(/^\*\s*/, "").replace(/\s+/g, " ").trim();
 }
 
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  const check = () => {
+    signal?.throwIfAborted();
+    if (!isOnUploadPage()) throw new KsPubError("ERR_NOT_UPLOAD_PAGE", "页面已离开词曲上传页，已停止当前填写", { hash: location.hash });
+  };
   await Promise.resolve();
-  signal?.throwIfAborted();
-  if (!isOnUploadPage()) {
-    throw new KsPubError("ERR_NOT_UPLOAD_PAGE", "页面已离开词曲上传页，已停止当前填写", { hash: location.hash });
-  }
+  check();
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     await new Promise<void>((resolve) => setTimeout(resolve, Math.min(150, deadline - Date.now())));
-    signal?.throwIfAborted();
-    if (!isOnUploadPage()) {
-      throw new KsPubError("ERR_NOT_UPLOAD_PAGE", "页面已离开词曲上传页，已停止当前填写", { hash: location.hash });
-    }
+    check();
   }
 }
 
@@ -115,6 +108,7 @@ async function fillTextField(
   labelText: string,
   value: string,
   signal?: AbortSignal,
+  allowOverLimit = false,
 ): Promise<void> {
   const item = findFormItem(form, labelText);
   if (!item) throw new KsPubError("ERR_FIELD_MISSING", `未找到字段「${labelText}」`, { field: labelText });
@@ -128,7 +122,9 @@ async function fillTextField(
   input.scrollIntoView({ block: "center" });
   nativeSet(input, value);
   await sleep(40, signal);
-  if (input.value !== value) {
+  const maxLen = input.maxLength > 0 ? input.maxLength : 0;
+  const expected = allowOverLimit && maxLen > 0 && value.length > maxLen ? value.slice(0, maxLen) : value;
+  if (input.value !== expected && !(allowOverLimit && input.value.length > 0)) {
     throw new KsPubError("ERR_FIELD_MISMATCH", `字段「${labelText}」回填校验失败（期望「${value}」，实际「${input.value}」）`, {
       field: labelText,
       expected: value,
@@ -339,8 +335,11 @@ function checkLyricDomFailure(item: HTMLElement): string {
 }
 
 /** 填写单首快手词曲作品信息并完成播放器截图、音频、歌词文件上传。 */
-export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ ok: boolean; step: PublishStep }> {
-  const { files, log, onStep, onProgress, signal } = opts;
+export async function runPublish(
+  job: CompositionJob,
+  opts: RunOpts,
+): Promise<{ ok: boolean; step: PublishStep; needsManual?: string }> {
+  const { files, log, onStep, onProgress, signal, manualIssues = [] } = opts;
   const emit = (step: string, ok: boolean, msg: string) => log({ step, ok, msg, ts: Date.now() });
 
   try {
@@ -350,10 +349,12 @@ export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ 
     const form = findForm();
     const screenshotFile = files[job.screenshotFileIndex];
     const audioFile = files[job.audioFileIndex];
-    const lyricFile = files[job.lyricFileIndex];
-    if (!screenshotFile || !audioFile || !lyricFile) {
-      throw new KsPubError("ERR_FILES_MISSING", "当前作品缺少必须的播放器截图、音频或歌词文件对象");
+    const lyricFile = job.lyricFileIndex >= 0 ? files[job.lyricFileIndex] : undefined;
+    if (!screenshotFile || !audioFile) {
+      throw new KsPubError("ERR_FILES_MISSING", "当前作品缺少必须的播放器截图或音频文件对象");
     }
+    const hasValidLyric = Boolean(lyricFile && lyricFile.size > 0);
+    const hasManual = manualIssues.length > 0;
 
     onStep?.("fields");
     const dims = await validateScreenshotDimensions(screenshotFile);
@@ -362,10 +363,10 @@ export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ 
     await selectUploadType(form, job.uploadType, signal);
     emit("fields", true, `选择上传类型：${job.uploadType}`);
 
-    await fillTextField(form, LBL_MUSIC_NAME, job.musicName, signal);
-    await fillTextField(form, LBL_ACTOR, job.actor, signal);
-    if (job.uploadType !== "曲作品") await fillTextField(form, LBL_LYRICIST, job.lyricist, signal);
-    if (job.uploadType !== "词作品") await fillTextField(form, LBL_COMPOSER, job.composer, signal);
+    await fillTextField(form, LBL_MUSIC_NAME, job.musicName, signal, hasManual);
+    await fillTextField(form, LBL_ACTOR, job.actor, signal, hasManual);
+    if (job.uploadType !== "曲作品") await fillTextField(form, LBL_LYRICIST, job.lyricist, signal, hasManual);
+    if (job.uploadType !== "词作品") await fillTextField(form, LBL_COMPOSER, job.composer, signal, hasManual);
     await ensureFieldEmpty(form, LBL_AUDIOVISUAL_OWNER, signal);
     emit("fields", true, `文本字段已填完：歌名「${job.musicName}」，歌手「${job.actor}」，录音录像创作者留空不填`);
     recordDiag("info", "publish", "FIELDS_OK", `字段填写完成：${job.musicName}`);
@@ -377,8 +378,8 @@ export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ 
     if (signal?.aborted) groupAc.abort(signal.reason);
     else signal?.addEventListener("abort", forwardAbort, { once: true });
 
-    const allNames = [screenshotFile.name, lyricFile.name, audioFile.name];
-    const state = { image: "上传中", audio: "上传中", lyric: "上传中" };
+    const allNames = [screenshotFile.name, ...(hasValidLyric && lyricFile ? [lyricFile.name] : []), audioFile.name];
+    const state = { image: "上传中", audio: "上传中", lyric: hasValidLyric ? "上传中" : "需人工" };
     const pushProgress = () => onProgress?.(`截图${state.image} · 音频${state.audio} · 歌词${state.lyric}`);
     onStep?.("audio");
     pushProgress();
@@ -391,7 +392,9 @@ export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ 
       isComplete: (item: HTMLElement) => boolean; isDomFailed?: (item: HTMLElement) => string; progressSelector: string;
     }> = [
       { kind: "image", stepName: "screenshot", labelText: LBL_SCREENSHOT, file: screenshotFile, timeoutMs: 60_000, delayMs: 0, doneMsg: `播放器截图上传完成：${screenshotFile.name}`, isComplete: isScreenshotDone, progressSelector: SEL_IMG_PROGRESS },
-      { kind: "lyric", stepName: "lyric", labelText: LBL_LYRIC, file: lyricFile, timeoutMs: 60_000, delayMs: 40, doneMsg: `歌词文件上传完成：${lyricFile.name}`, isComplete: isLyricDone, isDomFailed: checkLyricDomFailure, progressSelector: SEL_LYRIC_PROGRESS },
+      ...(hasValidLyric && lyricFile
+        ? [{ kind: "lyric" as const, stepName: "lyric", labelText: LBL_LYRIC, file: lyricFile, timeoutMs: 60_000, delayMs: 40, doneMsg: `歌词文件上传完成：${lyricFile.name}`, isComplete: isLyricDone, isDomFailed: checkLyricDomFailure, progressSelector: SEL_LYRIC_PROGRESS }]
+        : []),
       { kind: "audio", stepName: "audio", labelText: LBL_AUDIO, file: audioFile, timeoutMs: 300_000, delayMs: 80, doneMsg: `音频上传并校验完成：${audioFile.name}`, isComplete: isAudioDone, isDomFailed: checkAudioDomFailure, progressSelector: SEL_AUDIO_PROGRESS },
     ];
     try {
@@ -420,6 +423,13 @@ export async function runPublish(job: CompositionJob, opts: RunOpts): Promise<{ 
     if (firstError) throw firstError;
 
     onStep?.("review");
+    if (hasManual) {
+      const reason = manualIssues.join("、");
+      emit("review", false, `已上传素材并保留页面，存在缺失/超限项需人工操作：${reason}`);
+      recordDiag("warn", "publish", "MANUAL_INTERVENTION_REQUIRED", `暂停等待人工处理：${reason}`, { musicName: job.musicName, manualIssues });
+      return { ok: true, step: "review", needsManual: reason };
+    }
+
     const finalForm = findForm();
     const checks: Array<[string, string]> = [
       [LBL_MUSIC_NAME, job.musicName],

@@ -5,7 +5,7 @@ import { APP_VERSION } from "../lib/version";
 import {
   appendBatchItems, busy, currentBatch, discardBatch, finishBatchScan, humanAction,
   initializeBatch, logs, notice, pauseBatch, resumeBatch, retryCurrent,
-  confirmSubmitted, startBatch, subscribe,
+  confirmSubmitted, skipCurrent, startBatch, subscribe,
 } from "./batch-controller";
 import { readFormFieldValues } from "./batch-page";
 import { clearDiagnostics, getDiagSnapshot, recordDiag, syncPanelAttributes } from "./diagnostics";
@@ -136,10 +136,11 @@ export function buildPublishPanel(body: HTMLElement): void {
   const pauseHint = el("div", "ks-pub-status");
   const retry = el("button", "ks-pub-next", "确认未提交，重填当前首");
   const confirmed = el("button", "ks-pub-next", "已在平台核实提交成功，继续");
+  const skipBtn = el("button", "ks-pub-next", "跳过当前首，继续下一首");
   const clear = el("button", "ks-pub-next", "清空队列");
-  for (const btn of [pause, retry, confirmed, clear]) btn.type = "button";
+  for (const btn of [pause, retry, confirmed, skipBtn, clear]) btn.type = "button";
   controls.append(pause, clear);
-  recover.append(retry, confirmed);
+  recover.append(retry, confirmed, skipBtn);
 
   const queue = el("div", "ks-pub-queue");
   const logBox = el("div", "ks-pub-log");
@@ -195,8 +196,10 @@ export function buildPublishPanel(body: HTMLElement): void {
       progressText.textContent = `进度 ${batch.index}/${batch.items.length} · 已提交 ${submittedCount} · 重复跳过 ${skippedCount}`;
     }
 
-    humanNotice.textContent = humanAction;
-    humanNotice.hidden = !humanAction;
+    const manualNotice =
+      batch?.paused && batch.phase === "review" && batch.message.startsWith("需人工处理") ? batch.message : "";
+    humanNotice.textContent = humanAction || manualNotice;
+    humanNotice.hidden = !(humanAction || manualNotice);
     errors.textContent = localError || settingsError || notice;
 
     const interrupted = Boolean(batch?.paused && ["filling", "submitting"].includes(batch.phase));
@@ -214,13 +217,15 @@ export function buildPublishPanel(body: HTMLElement): void {
     retry.disabled =
       !batch || busy || !batch.paused || !["filling", "review", "submitting"].includes(batch.phase);
     confirmed.disabled = !batch || !["review", "submitting"].includes(batch.phase);
+    skipBtn.disabled = retry.disabled;
     retry.hidden = retry.disabled;
     confirmed.hidden = confirmed.disabled;
-    recover.hidden = retry.hidden && confirmed.hidden;
+    skipBtn.hidden = skipBtn.disabled;
+    recover.hidden = retry.hidden && confirmed.hidden && skipBtn.hidden;
     clear.disabled = !batch || busy || importing;
 
     if (batch && batch.formatVersion !== CURRENT_BATCH_FORMAT_VERSION) {
-      pause.disabled = retry.disabled = confirmed.disabled = true;
+      pause.disabled = retry.disabled = confirmed.disabled = skipBtn.disabled = true;
     }
 
     skippedReport.hidden = !skippedFailures.length;
@@ -240,55 +245,37 @@ export function buildPublishPanel(body: HTMLElement): void {
     syncPanelAttributes(body.closest(`#${PANEL_ROOT_ID}`));
   }
 
+  const fail = (msg: string) => {
+    localError = msg;
+    render();
+    errors.scrollIntoView({ block: "nearest" });
+  };
   const action = (task: () => Promise<void>) => {
     localError = "";
-    void task().catch((error) => {
-      localError = (error as Error).message;
-      render();
-    });
+    void task().catch((error) => { localError = (error as Error).message; render(); });
   };
-
-  forget.onclick = () =>
-    action(async () => {
-      if (busy || importing) return;
-      await clearMemory();
-      uploadType.value = "词曲作品";
-      autoSubmit.checked = true;
-      finishToList.checked = false;
-      forget.textContent = "长期记忆已清除";
-    });
-
+  forget.onclick = () => action(async () => {
+    if (busy || importing) return;
+    await clearMemory();
+    uploadType.value = "词曲作品"; autoSubmit.checked = true; finishToList.checked = false;
+    forget.textContent = "长期记忆已清除";
+  });
   pause.onclick = () => action(currentBatch?.paused ? resumeBatch : pauseBatch);
   retry.onclick = () => action(retryCurrent);
   confirmed.onclick = () => action(confirmSubmitted);
-  clear.onclick = () =>
-    action(async () => {
-      await discardBatch();
-      skippedFailures = [];
-      skippedList.textContent = "";
-      skippedReport.open = false;
-    });
+  skipBtn.onclick = () => action(skipCurrent);
+  clear.onclick = () => action(async () => {
+    await discardBatch();
+    skippedFailures = []; skippedList.textContent = ""; skippedReport.open = false;
+  });
 
   async function importFiles(readFiles: () => Promise<File[]>): Promise<void> {
     const appendable = canAppendImport(currentBatch);
     if (importing || (!appendable && (busy || (currentBatch && currentBatch.phase !== "done")))) {
-      localError = importing ? "正在读取文件夹，请稍候。" : blockedMessage();
-      render();
-      errors.scrollIntoView({ block: "nearest" });
-      return;
+      return fail(importing ? "正在读取文件夹，请稍候。" : blockedMessage());
     }
-    localError = "";
-    skippedFailures = [];
-    skippedList.textContent = "";
-    skippedReport.open = false;
-    try {
-      await assertExtensionContext();
-    } catch (error) {
-      localError = (error as Error).message;
-      render();
-      errors.scrollIntoView({ block: "nearest" });
-      return;
-    }
+    localError = ""; skippedFailures = []; skippedList.textContent = ""; skippedReport.open = false;
+    try { await assertExtensionContext(); } catch (error) { return fail((error as Error).message); }
 
     importStage = "已收到文件夹，正在读取文件…";
     importing = true;

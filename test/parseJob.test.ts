@@ -16,7 +16,7 @@ import {
   resolveSongAndActor,
   stemName,
 } from "../src/lib/parseJob.ts";
-import { validateBatch } from "../src/lib/batch.ts";
+import { findManualInterventionIssues, validateBatch } from "../src/lib/batch.ts";
 
 function f(name: string, content = "x"): File {
   return new File([content], name, { type: "application/octet-stream" });
@@ -151,7 +151,25 @@ test("缺少非封面截图、超过30字、不支持的音频格式会明确报
     files: longFiles,
     textByRelPath: { [`目录/姜南溪-${longName}/${longName}.txt`]: sampleLyrics },
   });
-  assert.throws(() => validateBatch(parsedLong), /歌曲名称超过30字/);
+  assert.doesNotThrow(() => validateBatch(parsedLong));
+  assert.deepEqual(
+    findManualInterventionIssues(parsedLong[0]!.job, parsedLong[0]!.files[2]),
+    ["歌曲名称超过30字"],
+  );
+
+  const missingCredits = parseBatchJobs({
+    files: [
+      fp("目录/歌手甲-无词曲/无词曲.wav", "wav"),
+      fp("目录/歌手甲-无词曲/无词曲.png", "png"),
+      fp("目录/歌手甲-无词曲/无词曲.txt", ""),
+    ],
+    textByRelPath: { "目录/歌手甲-无词曲/无词曲.txt": "" },
+  });
+  assert.doesNotThrow(() => validateBatch(missingCredits));
+  assert.deepEqual(
+    findManualInterventionIssues(missingCredits[0]!.job, missingCredits[0]!.files[2]),
+    ["缺少词作者", "缺少曲作者", "歌词文件为空"],
+  );
 
   assert.throws(
     () =>

@@ -22,6 +22,7 @@ modules:
       - src/lib/version.ts
       - src/lib/parseJob.ts
       - src/lib/batch.ts
+      - src/lib/ocr-parse.ts
     contracts:
       - composition-job
       - folder-parser
@@ -60,6 +61,7 @@ modules:
       - src/content/submission-observer.ts
       - src/content/publish.ts
       - src/content/batch-page.ts
+      - src/content/ocr-client.ts
     depends_on:
       - domain
       - platform-contract
@@ -68,6 +70,7 @@ modules:
       - src/content/probe.ts
       - src/content/publish.ts
       - src/content/batch-page.ts
+      - src/content/ocr-client.ts
     contracts:
       - upload-form-driver
       - main-world-xhr-observer
@@ -96,6 +99,7 @@ modules:
   extension-ui:
     paths:
       - src/background.ts
+      - src/offscreen.ts
       - src/content/main.ts
       - src/content/sidebar.ts
       - src/content/queue-list.ts

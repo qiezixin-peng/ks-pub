@@ -2,7 +2,7 @@ import {
   AUDIO_EXT, IMG_EXT, LYRIC_EXT,
   MAX_AUDIO_BYTES, MAX_FIELD_LEN, MAX_IMAGE_BYTES, MAX_LYRIC_BYTES,
 } from "./parseJob.ts";
-import type { PublishQueueItem } from "./types.ts";
+import type { CompositionJob, PublishQueueItem } from "./types.ts";
 
 export class DuplicateCompositionError extends Error {
   constructor(message: string) {
@@ -63,7 +63,7 @@ export interface BatchDriver {
   save: (batch: Batch) => Promise<void>;
   freshPage: () => Promise<void>;
   navigate: () => void;
-  fill: (item: PublishQueueItem) => Promise<void>;
+  fill: (item: PublishQueueItem) => Promise<{ needsManual?: string } | void>;
   submit: (opts: SubmitOpts) => Promise<void>;
 }
 
@@ -77,6 +77,30 @@ export function prepareCurrentRetry(batch: Batch): void {
   item.status = "pending";
   batch.phase = "ready";
   batch.message = "已确认当前首尚未提交，准备重新填写";
+}
+
+/** 人工决定放弃并跳过当前待处理作品，继续处理队列下一首。 */
+export function prepareCurrentSkip(batch: Batch): void {
+  if (!batch.paused || !["filling", "review", "submitting"].includes(batch.phase)) {
+    throw new Error("请先暂停当前任务再跳过");
+  }
+  const item = batch.items[batch.index];
+  if (!item || item.status === "submitted") throw new Error("已提交的作品不能跳过");
+  item.status = "skipped";
+  batch.index++;
+  batch.paused = false;
+  batch.phase =
+    batch.index === batch.items.length
+      ? batch.scanComplete === false
+        ? "waiting"
+        : "done"
+      : "ready";
+  batch.message =
+    batch.phase === "done"
+      ? batchCompletionMessage(batch)
+      : batch.phase === "waiting"
+        ? "已跳过当前作品，等待后续项目扫描…"
+        : `已跳过当前作品，准备第 ${batch.index + 1}/${batch.items.length} 首`;
 }
 
 /** 单页拥有单一执行器；离开页面或点击提交前必须先持久化状态。 */
@@ -106,10 +130,16 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
       batch.message = `填写第 ${batch.index + 1}/${batch.items.length} 首：${item.job.musicName}`;
       await save();
       check();
-      await driver.fill(item);
+      const fillRes = await driver.fill(item);
       check();
       batch.phase = "review";
       item.status = "review";
+      if (fillRes && fillRes.needsManual) {
+        batch.paused = true;
+        batch.message = `需人工处理（${fillRes.needsManual}）：请在左侧网页补全后手动提交，再点「已在平台核实提交成功，继续」或「跳过当前首」`;
+        await save();
+        return;
+      }
       batch.message = batch.autoSubmit
         ? "填写与上传完成，准备提交"
         : "填写与上传完成，等待你在网页点击提交，成功后自动继续";
@@ -181,31 +211,32 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
   }
 }
 
+/** 检查完成截图 OCR + 文件名/歌词兜底后，是否仍存在空白或超限项需要暂停提示人工操作。 */
+export function findManualInterventionIssues(job: CompositionJob, lyricFile?: File): string[] {
+  const issues: string[] = [];
+  const checkText = (label: string, val: string) => {
+    const t = val.trim();
+    if (!t) issues.push(`缺少${label}`);
+    else if (t.length > MAX_FIELD_LEN) issues.push(`${label}超过${MAX_FIELD_LEN}字`);
+  };
+
+  checkText("歌曲名称", job.musicName);
+  checkText("歌手名", job.actor);
+  if (job.uploadType !== "曲作品") checkText("词作者", job.lyricist);
+  if (job.uploadType !== "词作品") checkText("曲作者", job.composer);
+
+  if (job.uploadType !== "曲作品") {
+    if (!lyricFile || !job.lyricFile) issues.push("缺少歌词文件");
+    else if (lyricFile.size <= 0) issues.push("歌词文件为空");
+  }
+  return issues;
+}
+
 export function validateBatch(items: PublishQueueItem[]): void {
   if (!items.length) throw new Error("没有找到可上传的音频文件（仅支持 mp3/wav）");
   for (const item of items) {
     const job = item.job;
     const problems: string[] = [];
-
-    const musicName = job.musicName.trim();
-    if (!musicName) problems.push("歌曲名称");
-    else if (musicName.length > MAX_FIELD_LEN) problems.push(`歌曲名称超过${MAX_FIELD_LEN}字`);
-
-    const actor = job.actor.trim();
-    if (!actor) problems.push("歌手名");
-    else if (actor.length > MAX_FIELD_LEN) problems.push(`歌手名超过${MAX_FIELD_LEN}字`);
-
-    if (job.uploadType !== "曲作品") {
-      const lyricist = job.lyricist.trim();
-      if (!lyricist) problems.push("词作者");
-      else if (lyricist.length > MAX_FIELD_LEN) problems.push(`词作者超过${MAX_FIELD_LEN}字`);
-    }
-
-    if (job.uploadType !== "词作品") {
-      const composer = job.composer.trim();
-      if (!composer) problems.push("曲作者");
-      else if (composer.length > MAX_FIELD_LEN) problems.push(`曲作者超过${MAX_FIELD_LEN}字`);
-    }
 
     const screenshot = job.screenshotFileIndex >= 0 ? item.files[job.screenshotFileIndex] : undefined;
     if (!screenshot || !job.screenshotFile) {
@@ -230,14 +261,9 @@ export function validateBatch(items: PublishQueueItem[]): void {
     }
 
     const lyric = job.lyricFileIndex >= 0 ? item.files[job.lyricFileIndex] : undefined;
-    if (!lyric || !job.lyricFile) {
-      problems.push("歌词文件");
-    } else if (!LYRIC_EXT.test(lyric.name)) {
-      problems.push("歌词格式需为 txt/lrc/krc");
-    } else if (lyric.size <= 0) {
-      problems.push("歌词文件为空");
-    } else if (lyric.size > MAX_LYRIC_BYTES) {
-      problems.push("歌词文件超过500KB");
+    if (lyric && job.lyricFile) {
+      if (!LYRIC_EXT.test(lyric.name)) problems.push("歌词格式需为 txt/lrc/krc");
+      else if (lyric.size > MAX_LYRIC_BYTES) problems.push("歌词文件超过500KB");
     }
 
     if (problems.length) {

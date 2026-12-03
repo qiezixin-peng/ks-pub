@@ -4,7 +4,9 @@ import {
   CURRENT_BATCH_FORMAT_VERSION,
   DuplicateCompositionError,
   canAppendImport,
+  findManualInterventionIssues,
   prepareCurrentRetry,
+  prepareCurrentSkip,
   releaseWaitingBatch,
   requireCurrentFormat,
   runBatch,
@@ -173,4 +175,34 @@ test("中断恢复与流式扫描等待栅栏工作正常", async () => {
 
   assert.doesNotThrow(() => requireCurrentFormat(b));
   assert.throws(() => requireCurrentFormat({ ...b, formatVersion: 99 }), /不受支持/);
+});
+
+test("缺失必填项或空歌词时填完可用信息后暂停提示人工处理，并支持跳过当前首", async () => {
+  const b = makeBatch(true, false);
+  b.phase = "navigating";
+  const { events, port, signal } = makeDriver(b);
+  port.fill = async (item) => {
+    events.push(`fill:${item.id}`);
+    if (item.id === b.items[0]!.id) return { needsManual: "缺少作曲、歌词文件为空" };
+  };
+  await runBatch(b, port, signal);
+  assert.equal(b.paused, true);
+  assert.equal(b.phase, "review");
+  assert.equal(b.index, 0);
+  assert.match(b.message, /需人工处理（缺少作曲、歌词文件为空）/);
+  assert.ok(!events.some((e) => e.startsWith("submit:")));
+
+  prepareCurrentSkip(b);
+  assert.equal(b.items[0]?.status, "skipped");
+  assert.equal(b.index, 1);
+  assert.equal(b.phase, "ready");
+  assert.equal(b.paused, false);
+
+  assert.deepEqual(
+    findManualInterventionIssues(
+      { ...b.items[0]!.job, lyricist: "", composer: "" },
+      new File([], "empty.txt"),
+    ),
+    ["缺少词作者", "缺少曲作者", "歌词文件为空"],
+  );
 });

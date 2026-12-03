@@ -1,12 +1,16 @@
 import {
   CURRENT_BATCH_FORMAT_VERSION,
   batchCompletionMessage,
+  findManualInterventionIssues,
   prepareCurrentRetry,
+  prepareCurrentSkip,
   releaseWaitingBatch,
   requireCurrentFormat,
   runBatch,
   validateBatch,
 } from "../lib/batch";
+import { needsScreenshotOcr } from "../lib/ocr-parse";
+import { enrichJobWithScreenshotOcr } from "./ocr-client";
 import type { Batch } from "../lib/batch";
 import type { LogLine, PublishQueueItem } from "../lib/types";
 import { isExtensionContextInvalidated } from "./memory";
@@ -213,11 +217,22 @@ async function execute(): Promise<void> {
           fill: async (item) => {
             logs.length = 0;
             markProgress();
+            const screenshotFile = item.files[item.job.screenshotFileIndex];
+            if (!item.job.ocrDone && screenshotFile && needsScreenshotOcr(item.job)) {
+              batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · 识别播放器截图…`;
+              changed();
+              item.job = await enrichJobWithScreenshotOcr(item.job, screenshotFile);
+              markProgress();
+              await save(batch);
+            }
+            const lyricFile = item.job.lyricFileIndex >= 0 ? item.files[item.job.lyricFileIndex] : undefined;
+            const manualIssues = findManualInterventionIssues(item.job, lyricFile);
             let result;
             try {
               result = await runPublish(item.job, {
                 files: item.files,
                 signal,
+                manualIssues,
                 log: (line) => {
                   markProgress();
                   log(line);
@@ -241,40 +256,24 @@ async function execute(): Promise<void> {
                 },
               });
             } catch (error) {
-              log({
-                step: "exception",
-                ok: false,
-                msg: error instanceof Error ? error.message : String(error),
-                ts: Date.now(),
-              });
+              log({ step: "exception", ok: false, msg: error instanceof Error ? error.message : String(error), ts: Date.now() });
               throw error;
             }
             if (!result.ok) throw new Error(logs.at(-1)?.msg || `填写失败：${result.step}`);
+            return result.needsManual ? { needsManual: result.needsManual } : undefined;
           },
-          submit: (opts) =>
-            submitAndWait({
-              ...opts,
-              signal,
-              onHumanAction: (message) => {
-                markProgress();
-                setHumanAction(message);
-              },
-            }),
+          submit: (opts) => submitAndWait({ ...opts, signal, onHumanAction: (m) => { markProgress(); setHumanAction(m); } }),
         },
         signal,
       );
-      resumeInPlace =
-        batch.phase === "navigating" && !batch.paused && !signal.aborted && isOnUploadPage();
+      resumeInPlace = batch.phase === "navigating" && !batch.paused && !signal.aborted && isOnUploadPage();
     });
   } catch (error) {
     notice = (error as Error).message;
     recordError("controller", error);
   } finally {
     window.clearInterval(watchdog);
-    humanAction = "";
-    busy = false;
-    aborter = null;
-    changed();
+    humanAction = ""; busy = false; aborter = null; changed();
     const rerun = resumeInPlace || executeRequested;
     executeRequested = false;
     if (rerun) window.setTimeout(() => void execute(), 0);
@@ -433,6 +432,17 @@ export async function retryCurrent(): Promise<void> {
   await resumeBatch();
 }
 
+export async function skipCurrent(): Promise<void> {
+  if (busy || !currentBatch) return;
+  requireCurrentFormat(currentBatch);
+  prepareCurrentSkip(currentBatch);
+  notice = "";
+  await save(currentBatch);
+  if (!currentBatch.paused && currentBatch.phase === "ready") {
+    void execute();
+  }
+}
+
 export async function confirmSubmitted(): Promise<void> {
   if (!currentBatch || !["review", "submitting"].includes(currentBatch.phase)) return;
   const batch = currentBatch;
@@ -451,18 +461,13 @@ export async function confirmSubmitted(): Promise<void> {
   requireCurrentFormat(currentBatch);
   currentBatch.items[currentBatch.index]!.status = "submitted";
   currentBatch.index++;
-  currentBatch.phase =
-    currentBatch.index === currentBatch.items.length
-      ? currentBatch.scanComplete === false
-        ? "waiting"
-        : "done"
-      : "ready";
-  currentBatch.message =
-    currentBatch.phase === "done"
-      ? batchCompletionMessage(currentBatch)
-      : currentBatch.phase === "waiting"
-        ? "已完成当前已识别作品，等待后续项目扫描…"
-        : `已确认提交 ${currentBatch.index}/${currentBatch.items.length} 首`;
+  const atEnd = currentBatch.index === currentBatch.items.length;
+  currentBatch.phase = atEnd ? (currentBatch.scanComplete === false ? "waiting" : "done") : "ready";
+  currentBatch.message = currentBatch.phase === "done"
+    ? batchCompletionMessage(currentBatch)
+    : currentBatch.phase === "waiting"
+      ? "已完成当前已识别作品，等待后续项目扫描…"
+      : `已确认提交 ${currentBatch.index}/${currentBatch.items.length} 首`;
   await resumeBatch();
 }
 

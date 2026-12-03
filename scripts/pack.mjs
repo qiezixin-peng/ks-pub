@@ -2,7 +2,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { crc32 } from "node:zlib";
+import { crc32, deflateRawSync } from "node:zlib";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = join(root, "dist");
@@ -15,10 +15,26 @@ const EXPECTED_FILES = [
   "content.css",
   "content.js",
   "manifest.json",
+  "ocr/chi_sim.traineddata.gz",
+  "ocr/eng.traineddata.gz",
+  "ocr/tesseract-core-lstm.wasm.js",
+  "ocr/worker.min.js",
+  "offscreen.html",
+  "offscreen.js",
   "submission-observer.js",
 ];
 
-const actualFiles = readdirSync(distDir).sort();
+function collectFiles(dir, prefix = "") {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...collectFiles(join(dir, entry.name), rel));
+    else if (entry.isFile()) out.push(rel);
+  }
+  return out;
+}
+
+const actualFiles = collectFiles(distDir).sort();
 if (JSON.stringify(actualFiles) !== JSON.stringify(EXPECTED_FILES)) {
   throw new Error(`dist 文件列表异常，期望 ${EXPECTED_FILES.join(", ")}，实际 ${actualFiles.join(", ")}`);
 }
@@ -30,6 +46,7 @@ if (manifest.manifest_version !== 3 || manifest.minimum_chrome_version !== "111"
 
 const FORBIDDEN_PATH_RE = /[CD]:\\|\/Users\/|\/home\/|三喜/;
 for (const file of actualFiles) {
+  if (file.startsWith("ocr/")) continue;
   const text = readFileSync(join(distDir, file), "utf8");
   const hit = text.match(FORBIDDEN_PATH_RE);
   if (hit) {
@@ -50,37 +67,42 @@ function buildZip(folderPrefix, files) {
   let offset = 0;
 
   for (const name of files) {
-    const data = readFileSync(join(distDir, name));
+    const raw = readFileSync(join(distDir, name));
+    const deflated = name.endsWith(".gz") ? raw : deflateRawSync(raw);
+    const useDeflate = !name.endsWith(".gz") && deflated.length < raw.length;
+    const payload = useDeflate ? deflated : raw;
+    const method = useDeflate ? 8 : 0;
     const entryName = Buffer.from(`${folderPrefix}/${name}`, "utf8");
-    const checksum = crc32(data) >>> 0;
-    const size = data.length >>> 0;
+    const checksum = crc32(raw) >>> 0;
+    const rawSize = raw.length >>> 0;
+    const packSize = payload.length >>> 0;
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(0x0800, 6);
-    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(method, 8);
     localHeader.writeUInt16LE(dosTime, 10);
     localHeader.writeUInt16LE(dosDate, 12);
     localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(size, 18);
-    localHeader.writeUInt32LE(size, 22);
+    localHeader.writeUInt32LE(packSize, 18);
+    localHeader.writeUInt32LE(rawSize, 22);
     localHeader.writeUInt16LE(entryName.length, 26);
     localHeader.writeUInt16LE(0, 28);
 
-    localParts.push(localHeader, entryName, data);
+    localParts.push(localHeader, entryName, payload);
 
     const centralHeader = Buffer.alloc(46);
     centralHeader.writeUInt32LE(0x02014b50, 0);
     centralHeader.writeUInt16LE(0x0314, 4);
     centralHeader.writeUInt16LE(20, 6);
     centralHeader.writeUInt16LE(0x0800, 8);
-    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(method, 10);
     centralHeader.writeUInt16LE(dosTime, 12);
     centralHeader.writeUInt16LE(dosDate, 14);
     centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(size, 20);
-    centralHeader.writeUInt32LE(size, 24);
+    centralHeader.writeUInt32LE(packSize, 20);
+    centralHeader.writeUInt32LE(rawSize, 24);
     centralHeader.writeUInt16LE(entryName.length, 28);
     centralHeader.writeUInt16LE(0, 30);
     centralHeader.writeUInt16LE(0, 32);
@@ -90,7 +112,7 @@ function buildZip(folderPrefix, files) {
     centralHeader.writeUInt32LE(offset >>> 0, 42);
 
     centralParts.push(centralHeader, entryName);
-    offset += localHeader.length + entryName.length + data.length;
+    offset += localHeader.length + entryName.length + payload.length;
   }
 
   const centralBuf = Buffer.concat(centralParts);

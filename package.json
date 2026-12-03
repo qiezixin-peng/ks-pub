@@ -1,6 +1,6 @@
 {
   "name": "ks-pub",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "private": true,
   "description": "快手音乐开放平台助手：词曲批量上传自动化侧栏插件（MV3，零后端；参照 tme-pub）",
   "type": "module",
@@ -17,9 +17,12 @@
   },
   "license": "UNLICENSED",
   "devDependencies": {
+    "@tesseract.js-data/chi_sim": "^1.0.0",
+    "@tesseract.js-data/eng": "^1.0.0",
     "@types/chrome": "0.2.2",
     "@types/node": "26.1.1",
     "esbuild": "0.28.1",
+    "tesseract.js": "^7.0.0",
     "typescript": "6.0.3"
   }
 }
