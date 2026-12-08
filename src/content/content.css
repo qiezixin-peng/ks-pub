@@ -401,6 +401,44 @@
 }
 .ks-pub-technical .ks-pub-actions { margin-top: 6px; grid-template-columns: repeat(3, 1fr); }
 
+.ks-pub-table-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--ks-surface);
+  border: 1px solid var(--ks-border);
+  border-radius: 10px;
+}
+.ks-pub-table-info {
+  min-width: 0;
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--ks-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ks-pub-table-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  position: relative;
+}
+.ks-pub-table-actions .ks-pub-next {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+.ks-pub-table-input {
+  position: absolute;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
 @container (min-width: 540px) {
   .ks-pub-song[open] { display: grid; grid-template-columns: 1fr 1fr; column-gap: 12px; }
   .ks-pub-song-summary { grid-column: 1 / -1; }

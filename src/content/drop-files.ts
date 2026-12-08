@@ -1,3 +1,4 @@
+import { TABLE_EXT } from "../lib/credit-table.ts";
 import {
   AUDIO_EXT,
   IGNORED_PATH_RE,
@@ -107,7 +108,8 @@ function isMaterialFile(name: string): boolean {
     AUDIO_EXT.test(name) ||
     UNSUPPORTED_AUDIO_EXT.test(name) ||
     IMG_EXT.test(name) ||
-    LYRIC_EXT.test(name)
+    LYRIC_EXT.test(name) ||
+    TABLE_EXT.test(name)
   );
 }
 

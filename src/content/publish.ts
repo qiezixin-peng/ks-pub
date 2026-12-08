@@ -368,7 +368,7 @@ export async function runPublish(
     if (job.uploadType !== "曲作品") await fillTextField(form, LBL_LYRICIST, job.lyricist, signal, hasManual);
     if (job.uploadType !== "词作品") await fillTextField(form, LBL_COMPOSER, job.composer, signal, hasManual);
     await ensureFieldEmpty(form, LBL_AUDIOVISUAL_OWNER, signal);
-    emit("fields", true, `文本字段已填完：歌名「${job.musicName}」，歌手「${job.actor}」，录音录像创作者留空不填`);
+    emit("fields", true, `文本字段已填完：歌名「${job.musicName}」，歌手「${job.actor}」，词/曲来源：${job.creditSource || "歌词/默认"}，录音录像创作者留空不填`);
     recordDiag("info", "publish", "FIELDS_OK", `字段填写完成：${job.musicName}`);
 
     const sharedBaselineErrors = snapshotErrorNodes();
@@ -379,7 +379,7 @@ export async function runPublish(
     else signal?.addEventListener("abort", forwardAbort, { once: true });
 
     const allNames = [screenshotFile.name, ...(hasValidLyric && lyricFile ? [lyricFile.name] : []), audioFile.name];
-    const state = { image: "上传中", audio: "上传中", lyric: hasValidLyric ? "上传中" : "需人工" };
+    const state = { image: "上传中", audio: "上传中", lyric: hasValidLyric ? "上传中" : "无(跳过)" };
     const pushProgress = () => onProgress?.(`截图${state.image} · 音频${state.audio} · 歌词${state.lyric}`);
     onStep?.("audio");
     pushProgress();
@@ -454,7 +454,7 @@ export async function runPublish(
     if (!audioItem || !isAudioDone(audioItem)) {
       throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：音频未处于完成状态");
     }
-    if (!lyricItem || !isLyricDone(lyricItem)) {
+    if (hasValidLyric && (!lyricItem || !isLyricDone(lyricItem))) {
       throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：歌词文件未处于完成状态");
     }
 

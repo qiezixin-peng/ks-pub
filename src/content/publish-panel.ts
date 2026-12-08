@@ -1,5 +1,6 @@
 import { CURRENT_BATCH_FORMAT_VERSION, canAppendImport, validateBatch } from "../lib/batch";
-import { applyRelativePaths, findICloudMaterialStubs, parseBatchJobs, partitionBatchProjects, relPath } from "../lib/parseJob";
+import { LEGACY_XLS_EXT, TABLE_EXT, type CreditTableIndex } from "../lib/credit-table";
+import { IGNORED_PATH_RE, applyRelativePaths, findICloudMaterialStubs, parseBatchJobs, partitionBatchProjects, relPath } from "../lib/parseJob";
 import type { PublishQueueItem, UploadType } from "../lib/types";
 import { APP_VERSION } from "../lib/version";
 import {
@@ -8,6 +9,8 @@ import {
   confirmSubmitted, skipCurrent, startBatch, subscribe,
 } from "./batch-controller";
 import { readFormFieldValues } from "./batch-page";
+import { clearCreditTable } from "./batch-store";
+import { createCreditTableBar } from "./credit-table-bar";
 import { clearDiagnostics, getDiagSnapshot, recordDiag, syncPanelAttributes } from "./diagnostics";
 import { captureDropSource, readCapturedDrop, readLyricTexts, yieldScanTurn } from "./drop-files";
 import {
@@ -161,7 +164,19 @@ export function buildPublishPanel(body: HTMLElement): void {
   let importStage = "";
   let importing = false;
   let skippedFailures: string[] = [];
+  let activeCreditTable: CreditTableIndex | null = null;
+  let tableStatusNote = "";
   const queueList = createQueueListRenderer(queue);
+  const tableBar = createCreditTableBar({
+    onChange: (table) => {
+      activeCreditTable = table;
+      if (table) tableStatusNote = `已载入词曲表格（${table.rowCount} 条），拖入物料文件夹即可使用`;
+      render();
+    },
+    onError: (msg) => { localError = msg; render(); errors.scrollIntoView({ block: "nearest" }); },
+    isBusy: () => importing || busy,
+  });
+  const restoreTable = tableBar.loadSaved();
 
   const blockedMessage = () =>
     currentBatch?.paused && ["filling", "review", "submitting"].includes(currentBatch.phase)
@@ -180,12 +195,13 @@ export function buildPublishPanel(body: HTMLElement): void {
     autoSubmit.disabled = active || !settingsReady || Boolean(settingsError);
     finishToList.disabled = active || !settingsReady || Boolean(settingsError);
     forget.disabled = busy || importing || !settingsReady;
+    tableBar.setDisabled(importing || busy);
 
     status.textContent = importing
       ? importStage
       : !settingsReady
         ? "正在读取填写偏好…"
-        : batch?.message || "拖入物料文件夹即可自动填写并上传音频与歌词";
+        : batch?.message || tableStatusNote || "拖入物料文件夹即可自动填写并上传（优先取 .xlsx 表格词曲，缺项回退 txt，再缺失填 /）";
 
     progress.hidden = progressText.hidden = !batch;
     if (batch) {
@@ -257,6 +273,8 @@ export function buildPublishPanel(body: HTMLElement): void {
   forget.onclick = () => action(async () => {
     if (busy || importing) return;
     await clearMemory();
+    await clearCreditTable().catch(() => {});
+    tableBar.setTable(null); tableStatusNote = "";
     uploadType.value = "词曲作品"; autoSubmit.checked = true; finishToList.checked = false;
     forget.textContent = "长期记忆已清除";
   });
@@ -274,25 +292,37 @@ export function buildPublishPanel(body: HTMLElement): void {
     if (importing || (!appendable && (busy || (currentBatch && currentBatch.phase !== "done")))) {
       return fail(importing ? "正在读取文件夹，请稍候。" : blockedMessage());
     }
-    localError = ""; skippedFailures = []; skippedList.textContent = ""; skippedReport.open = false;
+    localError = ""; tableStatusNote = ""; skippedFailures = []; skippedList.textContent = ""; skippedReport.open = false;
     try { await assertExtensionContext(); } catch (error) { return fail((error as Error).message); }
 
-    importStage = "已收到文件夹，正在读取文件…";
-    importing = true;
-    render();
+    importStage = "已收到文件，正在读取…";
+    importing = true; render();
 
     try {
       const files = await readFiles();
-      await restoreSettings;
+      await Promise.all([restoreSettings, restoreTable]);
       if (settingsError) throw new Error(settingsError);
-      if (!files.length) throw new Error("没有读取到文件，请拖入快手物料文件夹");
+      if (!files.length) throw new Error("没有读取到文件，请拖入快手物料文件夹或 .xlsx 表格");
+
+      const validFiles = files.filter((file) => !IGNORED_PATH_RE.test(relPath(file)));
+      const xlsxFiles = validFiles.filter((file) => TABLE_EXT.test(file.name));
+      const legacyXls = validFiles.filter((file) => LEGACY_XLS_EXT.test(file.name) && !TABLE_EXT.test(file.name));
+      if (xlsxFiles.length) {
+        importStage = `正在解析词曲表格（${xlsxFiles.length} 个）…`; status.textContent = importStage;
+        await tableBar.importTableFiles(xlsxFiles);
+      } else if (legacyXls.length && !partitionBatchProjects(files).length) {
+        throw new Error(`「${legacyXls[0]!.name}」为旧版 .xls 格式，请用 Excel / WPS 另存为 .xlsx 后再导入`);
+      }
 
       const projects = partitionBatchProjects(files);
       const icloudStubs = findICloudMaterialStubs(files);
       if (!projects.length && icloudStubs.length) {
         throw new Error(`检测到 macOS iCloud 未下载占位文件（如 ${icloudStubs[0]}），请先在访达中右键「立即下载」到本地后再拖入`);
       }
-      if (!projects.length) throw new Error("没有找到音频文件（支持 mp3/wav）");
+      if (!projects.length) {
+        if (xlsxFiles.length) { importing = false; render(); return; }
+        throw new Error("没有找到音频文件（支持 mp3/wav）");
+      }
 
       const IMPORT_CHUNK_SIZE = 10;
       let started = false;
@@ -303,8 +333,7 @@ export function buildPublishPanel(body: HTMLElement): void {
 
       const flushAdditions = async () => {
         if (!pendingAdditions.length) return;
-        const batchChunk = pendingAdditions.splice(0, pendingAdditions.length);
-        await appendBatchItems(batchChunk);
+        await appendBatchItems(pendingAdditions.splice(0, pendingAdditions.length));
       };
 
       try {
@@ -324,6 +353,7 @@ export function buildPublishPanel(body: HTMLElement): void {
               files: projectFiles,
               textByRelPath: await readLyricTexts(projectFiles),
               uploadType: uploadType.value as UploadType,
+              creditTable: activeCreditTable,
             });
             if (items.length) validateBatch(items);
           } catch (error) {
@@ -336,12 +366,9 @@ export function buildPublishPanel(body: HTMLElement): void {
 
           if (!started) {
             await startBatch(items, autoSubmit.checked, finishToList.checked, false);
-            started = true;
-            recognized += items.length;
-            render();
+            started = true; recognized += items.length; render();
           } else {
-            pendingAdditions.push(...items);
-            recognized += items.length;
+            pendingAdditions.push(...items); recognized += items.length;
             if (pendingAdditions.length >= IMPORT_CHUNK_SIZE) await flushAdditions();
           }
         }
@@ -411,55 +438,35 @@ export function buildPublishPanel(body: HTMLElement): void {
     void importFiles(() => readCapturedDrop(captured));
   });
 
-  const buildDiagPayload = () =>
-    JSON.stringify({
-      version: APP_VERSION,
-      probe: probePage(),
-      route: location.hash,
-      busy,
-      importing,
-      phase: currentBatch?.phase ?? "无队列",
-      paused: currentBatch?.paused,
-      status: status.textContent,
-      error: errors.textContent,
-      hasForm: Boolean(document.querySelector(SEL_FORM)),
-      formValues: readFormFieldValues(),
-      uploadedCounts: {
-        screenshot: document.querySelectorAll(SEL_IMG_PREVIEW).length,
-        audio: document.querySelectorAll(SEL_AUDIO_ITEM).length,
-        lyric: document.querySelectorAll(SEL_LYRIC_NAME).length,
-      },
-      diag: getDiagSnapshot(),
-    }, null, 2);
+  const buildDiagPayload = () => JSON.stringify({
+    version: APP_VERSION,
+    probe: probePage(),
+    route: location.hash,
+    busy, importing,
+    phase: currentBatch?.phase ?? "无队列",
+    paused: currentBatch?.paused,
+    status: status.textContent,
+    error: errors.textContent,
+    hasForm: Boolean(document.querySelector(SEL_FORM)),
+    formValues: readFormFieldValues(),
+    uploadedCounts: { screenshot: document.querySelectorAll(SEL_IMG_PREVIEW).length, audio: document.querySelectorAll(SEL_AUDIO_ITEM).length, lyric: document.querySelectorAll(SEL_LYRIC_NAME).length },
+    diag: getDiagSnapshot(),
+  }, null, 2);
 
-  diagnose.onclick = () => {
-    diagnostic.hidden = false;
-    diagnostic.value = buildDiagPayload();
-    diagnostic.focus();
-    diagnostic.select();
-  };
-
-  copyDiag.onclick = () => {
+  const openDiag = (copy: boolean) => {
     const text = buildDiagPayload();
     diagnostic.hidden = false;
     diagnostic.value = text;
     diagnostic.focus();
     diagnostic.select();
+    if (!copy) return;
     const markCopied = () => { copyDiag.textContent = "已复制诊断日志"; };
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).then(markCopied, () => { document.execCommand("copy"); markCopied(); });
-    } else {
-      document.execCommand("copy");
-      markCopied();
-    }
+    if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(markCopied, () => { document.execCommand("copy"); markCopied(); });
+    else { document.execCommand("copy"); markCopied(); }
   };
-
-  clearDiag.onclick = () => {
-    clearDiagnostics();
-    logs.length = 0;
-    diagnostic.value = "";
-    render();
-  };
+  diagnose.onclick = () => openDiag(false);
+  copyDiag.onclick = () => openDiag(true);
+  clearDiag.onclick = () => { clearDiagnostics(); logs.length = 0; diagnostic.value = ""; render(); };
 
   technical.addEventListener("toggle", render);
   window.addEventListener(MEMORY_ERROR_EVENT, () => {
@@ -471,7 +478,7 @@ export function buildPublishPanel(body: HTMLElement): void {
   const summaryCard = el("div", "ks-pub-summary-card");
   summaryCard.append(progressText, progress, status, humanNotice, errors, controls, recover, pauseHint);
   const fixed = el("div", "ks-pub-fixed-top");
-  fixed.append(drop, summaryCard);
+  fixed.append(drop, tableBar.root, summaryCard);
   const scrolling = el("div", "ks-pub-scroll-content");
   scrolling.append(skippedReport, queue, options, technical);
   body.append(fixed, scrolling);

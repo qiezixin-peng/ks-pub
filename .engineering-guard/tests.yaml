@@ -68,10 +68,10 @@ suites:
       args:
         - --test
         - test/batch.test.ts
+        - test/credit-table.test.ts
         - test/diagnostics.test.ts
         - test/drop-files.test.ts
         - test/memory.test.ts
-        - test/ocr-parse.test.ts
         - test/parseJob.test.ts
         - test/sitemap.test.ts
       cwd: .

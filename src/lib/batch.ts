@@ -211,8 +211,8 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
   }
 }
 
-/** 检查完成截图 OCR + 文件名/歌词兜底后，是否仍存在空白或超限项需要暂停提示人工操作。 */
-export function findManualInterventionIssues(job: CompositionJob, lyricFile?: File): string[] {
+/** 检查「表格 → 歌词 → /」解析后，是否仍存在空白或超 30 字的平台拦截项。 */
+export function findManualInterventionIssues(job: CompositionJob, _lyricFile?: File): string[] {
   const issues: string[] = [];
   const checkText = (label: string, val: string) => {
     const t = val.trim();
@@ -224,11 +224,6 @@ export function findManualInterventionIssues(job: CompositionJob, lyricFile?: Fi
   checkText("歌手名", job.actor);
   if (job.uploadType !== "曲作品") checkText("词作者", job.lyricist);
   if (job.uploadType !== "词作品") checkText("曲作者", job.composer);
-
-  if (job.uploadType !== "曲作品") {
-    if (!lyricFile || !job.lyricFile) issues.push("缺少歌词文件");
-    else if (lyricFile.size <= 0) issues.push("歌词文件为空");
-  }
   return issues;
 }
 

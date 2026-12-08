@@ -1,4 +1,5 @@
 import type { Batch } from "../lib/batch";
+import type { CreditTableIndex } from "../lib/credit-table";
 
 // 仅在浏览器当前域名的 IndexedDB 缓存文件实体，进度刷新时不重写已有二进制数据。
 type SavedBatch = Omit<Batch, "items"> & {
@@ -206,4 +207,34 @@ export async function clearBatch(): Promise<void> {
   tx.objectStore("files").delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]));
   await complete;
   fileKeys = [];
+}
+
+const CREDIT_TABLE_KEY = "ks-pub-credit-table-v1";
+
+export async function saveCreditTable(table: CreditTableIndex): Promise<void> {
+  await serializeWrite(async () => {
+    const connection = await db();
+    const tx = connection.transaction("state", "readwrite");
+    const complete = done(tx);
+    tx.objectStore("state").put(table, CREDIT_TABLE_KEY);
+    await complete;
+  });
+}
+
+export async function loadCreditTable(): Promise<CreditTableIndex | null> {
+  const connection = await db();
+  const saved = await request<CreditTableIndex | undefined>(
+    connection.transaction("state").objectStore("state").get(CREDIT_TABLE_KEY),
+  );
+  return saved ?? null;
+}
+
+export async function clearCreditTable(): Promise<void> {
+  await serializeWrite(async () => {
+    const connection = await db();
+    const tx = connection.transaction("state", "readwrite");
+    const complete = done(tx);
+    tx.objectStore("state").delete(CREDIT_TABLE_KEY);
+    await complete;
+  });
 }

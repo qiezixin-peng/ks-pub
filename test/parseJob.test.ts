@@ -166,9 +166,11 @@ test("缺少非封面截图、超过30字、不支持的音频格式会明确报
     textByRelPath: { "目录/歌手甲-无词曲/无词曲.txt": "" },
   });
   assert.doesNotThrow(() => validateBatch(missingCredits));
+  assert.equal(missingCredits[0]!.job.lyricist, "/");
+  assert.equal(missingCredits[0]!.job.composer, "/");
   assert.deepEqual(
     findManualInterventionIssues(missingCredits[0]!.job, missingCredits[0]!.files[2]),
-    ["缺少词作者", "缺少曲作者", "歌词文件为空"],
+    [],
   );
 
   assert.throws(

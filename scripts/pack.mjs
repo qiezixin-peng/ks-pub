@@ -15,12 +15,6 @@ const EXPECTED_FILES = [
   "content.css",
   "content.js",
   "manifest.json",
-  "ocr/chi_sim.traineddata.gz",
-  "ocr/eng.traineddata.gz",
-  "ocr/tesseract-core-lstm.wasm.js",
-  "ocr/worker.min.js",
-  "offscreen.html",
-  "offscreen.js",
   "submission-observer.js",
 ];
 
@@ -46,7 +40,6 @@ if (manifest.manifest_version !== 3 || manifest.minimum_chrome_version !== "111"
 
 const FORBIDDEN_PATH_RE = /[CD]:\\|\/Users\/|\/home\/|三喜/;
 for (const file of actualFiles) {
-  if (file.startsWith("ocr/")) continue;
   const text = readFileSync(join(distDir, file), "utf8");
   const hit = text.match(FORBIDDEN_PATH_RE);
   if (hit) {

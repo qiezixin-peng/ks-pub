@@ -9,8 +9,6 @@ import {
   runBatch,
   validateBatch,
 } from "../lib/batch";
-import { needsScreenshotOcr } from "../lib/ocr-parse";
-import { enrichJobWithScreenshotOcr } from "./ocr-client";
 import type { Batch } from "../lib/batch";
 import type { LogLine, PublishQueueItem } from "../lib/types";
 import { isExtensionContextInvalidated } from "./memory";
@@ -217,14 +215,6 @@ async function execute(): Promise<void> {
           fill: async (item) => {
             logs.length = 0;
             markProgress();
-            const screenshotFile = item.files[item.job.screenshotFileIndex];
-            if (!item.job.ocrDone && screenshotFile && needsScreenshotOcr(item.job)) {
-              batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · 识别播放器截图…`;
-              changed();
-              item.job = await enrichJobWithScreenshotOcr(item.job, screenshotFile);
-              markProgress();
-              await save(batch);
-            }
             const lyricFile = item.job.lyricFileIndex >= 0 ? item.files[item.job.lyricFileIndex] : undefined;
             const manualIssues = findManualInterventionIssues(item.job, lyricFile);
             let result;

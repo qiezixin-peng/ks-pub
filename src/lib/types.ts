@@ -47,8 +47,8 @@ export interface CompositionJob {
   lyricFileIndex: number;
   /** 歌词文本字符数（用于队列预览）。 */
   lyricCharCount: number;
-  /** 是否已完成播放器截图本地 OCR 识别与合并。 */
-  ocrDone?: boolean;
+  /** 词曲作者来源摘要（表格 / 歌词 / 默认/）。 */
+  creditSource?: string;
 }
 
 export type PublishQueueStatus = "pending" | "running" | "review" | "failed" | "submitted" | "skipped";

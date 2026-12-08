@@ -1,12 +1,14 @@
 // parseJob.ts — 把用户拖入/选择的本地物料文件夹解析为快手词曲上传队列（PublishQueueItem[]）。
 // 纯函数，无 DOM 依赖，可单测。
 
+import { cleanCreditValue, lookupCreditTable, type CreditTableIndex } from "./credit-table.ts";
 import type { CompositionJob, PublishQueueItem, UploadType } from "./types.ts";
 
 export interface ParseBatchInput {
   files: File[];
   textByRelPath: Record<string, string>;
   uploadType?: UploadType;
+  creditTable?: CreditTableIndex | null;
 }
 
 /** 支持的音频扩展名（平台限制 mp3 / wav）。 */
@@ -310,7 +312,7 @@ export function partitionBatchProjects(files: File[]): File[][] {
 
 /** 解析一组文件为快手词曲上传队列，仅保留需要的音频、截图和歌词文件。 */
 export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
-  const { files, textByRelPath, uploadType = "词曲作品" } = input;
+  const { files, textByRelPath, uploadType = "词曲作品", creditTable } = input;
   if (!files.length) return [];
 
   const groups = new Map<string, File[]>();
@@ -367,6 +369,16 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
       const lyric = pickLyricFile(lyrics, songName, singleAudio, aliases);
       const lyricText = lyric ? (textByRelPath[relPath(lyric)] ?? "") : "";
       const credits = parseCredits(lyricText);
+      const tableHit = lookupCreditTable(creditTable, songName, actor);
+      const pickCredit = (fromTable: string | undefined, fromTxt: string | null) => {
+        if (fromTable) return { value: fromTable, src: "表格" };
+        const cleanedTxt = cleanCreditValue(fromTxt);
+        if (cleanedTxt) return { value: cleanedTxt, src: "歌词" };
+        return { value: "/", src: "默认/" };
+      };
+      const lyricistRes = uploadType === "曲作品" ? null : pickCredit(tableHit?.lyricist, credits.lyricist);
+      const composerRes = uploadType === "词作品" ? null : pickCredit(tableHit?.composer, credits.composer);
+      const creditSource = [...new Set([lyricistRes?.src, composerRes?.src].filter(Boolean))].join("+");
 
       const itemFiles: File[] = [audio];
       const audioFileIndex = 0;
@@ -385,8 +397,9 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
         uploadType,
         musicName: songName,
         actor,
-        lyricist: credits.lyricist ?? "",
-        composer: credits.composer ?? "",
+        lyricist: lyricistRes?.value ?? "",
+        composer: composerRes?.value ?? "",
+        creditSource,
         audiovisualOwner: "",
         screenshotFile: screenshot ? normalizeUnicode(screenshot.name) : "",
         screenshotFileIndex,
