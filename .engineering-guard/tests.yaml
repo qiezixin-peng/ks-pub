@@ -68,11 +68,13 @@ suites:
       args:
         - --test
         - test/batch.test.ts
+        - test/batch-store.test.ts
         - test/credit-table.test.ts
         - test/diagnostics.test.ts
         - test/drop-files.test.ts
         - test/memory.test.ts
         - test/parseJob.test.ts
+        - test/queue-list.test.ts
         - test/sitemap.test.ts
       cwd: .
       timeout: 5m
@@ -85,6 +87,7 @@ suites:
       - diagnostics
       - platform-driver
       - storage-runtime
+      - extension-ui
     level: unit
     critical: true
     cache:

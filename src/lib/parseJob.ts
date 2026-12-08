@@ -34,6 +34,7 @@ export const MAX_LYRIC_BYTES = 500 * 1024;
 
 const TEMPO_RE = /(?:[（(]\s*\d+(?:\.\d+)?x\s*[）)]|加速|加快速度|降速|减速|减慢速度|慢速|慢版|快版|speed\s*(?:up|down)|fast|slow)/i;
 const DASH_RE = /[-－—–―]/;
+export const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true });
 
 /** 统一规范化为 Unicode NFC，避免 macOS NFD 组合字符导致同名匹配或平台提交异常。 */
 function normalizeUnicode(text: string): string {
@@ -239,7 +240,7 @@ export function pickPlayerScreenshot(
 ): File | undefined {
   const candidates = [...images]
     .filter(file => !COVER_NAME_RE.test(stripExt(file.name)))
-    .sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }));
+    .sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
   if (!candidates.length) return undefined;
 
   const matched = matchByCandidateNames(candidates, [songName, ...aliases]);
@@ -260,9 +261,7 @@ export function pickLyricFile(
   singleAudio: boolean,
   aliases: string[] = [],
 ): File | undefined {
-  const candidates = [...lyrics].sort((a, b) =>
-    a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }),
-  );
+  const candidates = [...lyrics].sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
   if (!candidates.length) return undefined;
 
   const matched = matchByCandidateNames(candidates, [songName, ...aliases]);
@@ -272,13 +271,38 @@ export function pickLyricFile(
   return undefined;
 }
 
-function projectOrderKey(dirPath: string): { base: string; tempo: number; dirPath: string } {
+export interface ProjectOrderKey {
+  base: string;
+  tempo: number;
+  dirPath: string;
+}
+
+export function projectOrderKey(dirPath: string): ProjectOrderKey {
   const dirName = dirPath.split("/").at(-1) || dirPath;
   return {
     base: stemName(dirName).toLocaleLowerCase(),
     tempo: TEMPO_RE.test(dirName) ? 1 : 0,
     dirPath,
   };
+}
+
+export function compareProjectOrderKeys(a: ProjectOrderKey, b: ProjectOrderKey): number {
+  const baseCmp = ZH_COLLATOR.compare(a.base, b.base);
+  if (baseCmp !== 0) return baseCmp;
+  if (a.tempo !== b.tempo) return a.tempo - b.tempo;
+  return ZH_COLLATOR.compare(a.dirPath, b.dirPath);
+}
+
+export function compareProjectPaths(aPath: string, bPath: string): number {
+  return compareProjectOrderKeys(projectOrderKey(aPath), projectOrderKey(bPath));
+}
+
+/** 预计算排序键的 Schwartzian transform，避免 9,000+ 目录排序时重复执行正则与区域比较。 */
+export function sortProjectPaths(paths: string[]): string[] {
+  return paths
+    .map(dirPath => ({ dirPath, key: projectOrderKey(dirPath) }))
+    .sort((a, b) => compareProjectOrderKeys(a.key, b.key))
+    .map(entry => entry.dirPath);
 }
 
 /** 按最小歌曲目录分组（忽略系统元数据），原版排在变速版之前。 */
@@ -294,20 +318,13 @@ export function partitionBatchProjects(files: File[]): File[][] {
     groups.set(dirPath, group);
   }
 
-  const audioGroups = [...groups.entries()]
+  return [...groups.entries()]
     .filter(([, groupFiles]) =>
       groupFiles.some(file => AUDIO_EXT.test(file.name) || UNSUPPORTED_AUDIO_EXT.test(file.name)),
     )
-    .sort(([aPath], [bPath]) => {
-      const a = projectOrderKey(aPath);
-      const b = projectOrderKey(bPath);
-      const baseCmp = a.base.localeCompare(b.base, "zh-Hans-CN", { numeric: true });
-      if (baseCmp !== 0) return baseCmp;
-      if (a.tempo !== b.tempo) return a.tempo - b.tempo;
-      return a.dirPath.localeCompare(b.dirPath, "zh-Hans-CN", { numeric: true });
-    });
-
-  return audioGroups.map(([, groupFiles]) => groupFiles);
+    .map(([dirPath, groupFiles]) => ({ key: projectOrderKey(dirPath), groupFiles }))
+    .sort((a, b) => compareProjectOrderKeys(a.key, b.key))
+    .map(entry => entry.groupFiles);
 }
 
 /** 解析一组文件为快手词曲上传队列，仅保留需要的音频、截图和歌词文件。 */
@@ -327,14 +344,7 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
   }
 
   const items: PublishQueueItem[] = [];
-  const sortedDirs = [...groups.keys()].sort((aPath, bPath) => {
-    const a = projectOrderKey(aPath);
-    const b = projectOrderKey(bPath);
-    const baseCmp = a.base.localeCompare(b.base, "zh-Hans-CN", { numeric: true });
-    if (baseCmp !== 0) return baseCmp;
-    if (a.tempo !== b.tempo) return a.tempo - b.tempo;
-    return a.dirPath.localeCompare(b.dirPath, "zh-Hans-CN", { numeric: true });
-  });
+  const sortedDirs = sortProjectPaths([...groups.keys()]);
 
   for (const dirPath of sortedDirs) {
     const groupFiles = groups.get(dirPath)!;
@@ -343,7 +353,7 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
       .sort((a, b) => {
         const tempoCmp = Number(TEMPO_RE.test(a.name)) - Number(TEMPO_RE.test(b.name));
         if (tempoCmp !== 0) return tempoCmp;
-        return a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true });
+        return ZH_COLLATOR.compare(a.name, b.name);
       });
     const unsupportedAudios = groupFiles.filter(file => UNSUPPORTED_AUDIO_EXT.test(file.name));
     if (!audios.length) {

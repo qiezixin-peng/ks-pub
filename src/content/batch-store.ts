@@ -1,10 +1,53 @@
-import type { Batch } from "../lib/batch";
-import type { CreditTableIndex } from "../lib/credit-table";
+import { MissingLocalFilesError, type Batch } from "../lib/batch.ts";
+import type { CreditTableIndex } from "../lib/credit-table.ts";
 
-// 仅在浏览器当前域名的 IndexedDB 缓存文件实体，进度刷新时不重写已有二进制数据。
+// 在浏览器 IndexedDB 仅维护当前首附近滑动窗口的待上传文件；已完成作品会即传即释，避免大批量占用数十 GB 配额。
+export const IDB_WINDOW_ITEMS = 25;
+export const IDB_WINDOW_MAX_BYTES = 180 * 1024 * 1024;
+
 type SavedBatch = Omit<Batch, "items"> & {
   items: Array<Omit<Batch["items"][number], "files"> & { fileKeys: number[] }>;
 };
+
+export interface WindowPlan {
+  releaseIndices: number[];
+  cacheIndices: number[];
+}
+
+export function planFileCacheWindow(
+  batch: Pick<Batch, "index" | "items">,
+  existingKeys: ReadonlyArray<ReadonlyArray<number>>,
+  maxItems = IDB_WINDOW_ITEMS,
+  maxBytes = IDB_WINDOW_MAX_BYTES,
+): WindowPlan {
+  const releaseIndices: number[] = [];
+  const cacheIndices: number[] = [];
+  let accumulatedBytes = 0;
+  const windowEnd = Math.min(batch.items.length, Math.max(0, batch.index) + maxItems);
+
+  for (let i = 0; i < batch.items.length; i++) {
+    const item = batch.items[i]!;
+    const done = i < batch.index || item.status === "submitted" || item.status === "skipped";
+    if (done) {
+      if ((existingKeys[i]?.length ?? 0) > 0 || item.files.length > 0) {
+        releaseIndices.push(i);
+      }
+      continue;
+    }
+    if (i >= batch.index && i < windowEnd) {
+      const itemBytes = item.files.reduce((sum, file) => sum + (file.size || 0), 0);
+      const alreadyCached = (existingKeys[i]?.length ?? 0) > 0;
+      const canFit = i === batch.index || accumulatedBytes + itemBytes <= maxBytes;
+      if (alreadyCached) {
+        accumulatedBytes += itemBytes;
+      } else if (item.files.length > 0 && canFit) {
+        cacheIndices.push(i);
+        accumulatedBytes += itemBytes;
+      }
+    }
+  }
+  return { releaseIndices, cacheIndices };
+}
 
 let database: Promise<IDBDatabase> | undefined;
 function db(): Promise<IDBDatabase> {
@@ -65,8 +108,28 @@ function request<T>(r: IDBRequest<T>): Promise<T> {
 }
 
 let fileKeys: number[][] = [];
+let nextFileKeyId = 0;
 let writeTail: Promise<void> = Promise.resolve();
+let quotaDegraded = false;
+let quotaWarningHandler: ((detail: string) => void) | undefined;
 const FILE_WRITE_CHUNK_SIZE = 4;
+
+export function setStorageWarningHandler(handler: ((detail: string) => void) | undefined): void {
+  quotaWarningHandler = handler;
+}
+
+export async function resetStoreMemoryForTest(): Promise<void> {
+  if (database) {
+    const conn = await database.catch(() => undefined);
+    conn?.close();
+  }
+  database = undefined;
+  fileKeys = [];
+  nextFileKeyId = 0;
+  writeTail = Promise.resolve();
+  quotaDegraded = false;
+  memoryTabKey = "";
+}
 
 function serializeWrite(operation: () => Promise<void>): Promise<void> {
   const result = writeTail.then(operation, operation);
@@ -89,6 +152,26 @@ async function deleteFiles(connection: IDBDatabase, key: string): Promise<void> 
   const complete = done(tx);
   tx.objectStore("files").delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]));
   await complete;
+}
+
+async function deleteFileKeys(connection: IDBDatabase, key: string, keysToDelete: number[]): Promise<void> {
+  if (!keysToDelete.length) return;
+  const tx = connection.transaction("files", "readwrite");
+  const complete = done(tx);
+  const store = tx.objectStore("files");
+  for (const fileIndex of keysToDelete) {
+    store.delete([key, fileIndex]);
+  }
+  await complete;
+}
+
+function isQuotaError(error: unknown): boolean {
+  if (error && typeof error === "object" && "name" in error) {
+    const name = String((error as { name?: unknown }).name);
+    if (name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return /quota|storage.*full|disk space/i.test(msg);
 }
 
 async function putFiles(
@@ -124,55 +207,114 @@ async function putState(connection: IDBDatabase, key: string, saved: SavedBatch)
   await complete;
 }
 
+async function syncBatchWindow(connection: IDBDatabase, key: string, batch: Batch): Promise<void> {
+  const nextFileKeys = batch.items.map((_, index) => [...(fileKeys[index] ?? [])]);
+  const plan = planFileCacheWindow(batch, nextFileKeys, IDB_WINDOW_ITEMS, IDB_WINDOW_MAX_BYTES);
+
+  if (plan.releaseIndices.length > 0) {
+    const keysToDelete: number[] = [];
+    for (const idx of plan.releaseIndices) {
+      keysToDelete.push(...(nextFileKeys[idx] ?? []));
+      nextFileKeys[idx] = [];
+      batch.items[idx]!.files = [];
+    }
+    await deleteFileKeys(connection, key, keysToDelete);
+    if (keysToDelete.length > 0) quotaDegraded = false;
+  }
+
+  for (const itemIndex of plan.cacheIndices) {
+    if (quotaDegraded) break;
+    const item = batch.items[itemIndex]!;
+    const unique = new Map<File, number>();
+    const entries: Array<{ index: number; file: File }> = [];
+    const assigned = item.files.map((file) => {
+      let id = unique.get(file);
+      if (id == null) {
+        id = nextFileKeyId++;
+        unique.set(file, id);
+        entries.push({ index: id, file });
+      }
+      return id;
+    });
+    try {
+      await putFiles(connection, key, entries);
+      nextFileKeys[itemIndex] = assigned;
+    } catch (error) {
+      await deleteFileKeys(connection, key, entries.map((e) => e.index)).catch(() => undefined);
+      if (isQuotaError(error)) {
+        quotaDegraded = true;
+        nextFileKeys[itemIndex] = [];
+        quotaWarningHandler?.(`IndexedDB 空间不足，已降级为仅内存句柄续传（第 ${itemIndex + 1} 首起停止预写缓存）`);
+        break;
+      }
+      throw error;
+    }
+  }
+
+  fileKeys = nextFileKeys;
+  await putState(connection, key, serializeBatch(batch, nextFileKeys));
+}
+
 export async function saveBatch(batch: Batch, includeFiles = false): Promise<void> {
   await serializeWrite(async () => {
     const connection = await db();
     const key = batchKey();
     if (includeFiles) {
-      const unique = new Map<File, number>();
-      const entries: Array<{ index: number; file: File }> = [];
-      const nextFileKeys = batch.items.map(item => item.files.map(file => {
-        let index = unique.get(file);
-        if (index == null) {
-          index = unique.size;
-          unique.set(file, index);
-          entries.push({ index, file });
-        }
-        return index;
-      }));
       await deleteFiles(connection, key);
-      await putFiles(connection, key, entries);
-      fileKeys = nextFileKeys;
+      fileKeys = [];
+      nextFileKeyId = 0;
+      quotaDegraded = false;
     }
-    await putState(connection, key, serializeBatch(batch, fileKeys));
+    await syncBatchWindow(connection, key, batch);
   });
 }
 
-/** 仅增量写入新增条目的文件，不重写队列中已缓存的大音频文件。 */
-export async function appendBatchFiles(batch: Batch, startIndex: number): Promise<void> {
+/** 仅按滑动窗口增量缓存近端待传作品，不再把上万首全部音频写入 IndexedDB。 */
+export async function appendBatchFiles(batch: Batch, _startIndex = 0): Promise<void> {
   await serializeWrite(async () => {
     const connection = await db();
     const key = batchKey();
-    const nextFileKeys = fileKeys.map(keys => [...keys]);
-    const entries: Array<{ index: number; file: File }> = [];
-    let nextKey = fileKeys.flat().reduce((max, value) => Math.max(max, value + 1), 0);
-    const unique = new Map<File, number>();
-    for (let itemIndex = startIndex; itemIndex < batch.items.length; itemIndex++) {
-      const keys = batch.items[itemIndex]!.files.map(file => {
-        let index = unique.get(file);
-        if (index == null) {
-          index = nextKey++;
-          unique.set(file, index);
-          entries.push({ index, file });
-        }
-        return index;
-      });
-      nextFileKeys[itemIndex] = keys;
-    }
-    await putFiles(connection, key, entries);
-    await putState(connection, key, serializeBatch(batch, nextFileKeys));
-    fileKeys = nextFileKeys;
+    await syncBatchWindow(connection, key, batch);
   });
+}
+
+export function hasCachedItemFiles(index: number): boolean {
+  return (fileKeys[index]?.length ?? 0) > 0;
+}
+
+export function itemNeedsLocalFiles(batch: Batch, index: number): boolean {
+  const item = batch.items[index];
+  if (!item || item.status === "submitted" || item.status === "skipped") return false;
+  if (item.files.length > 0) return false;
+  return !hasCachedItemFiles(index);
+}
+
+/** 按需读取单首待上传作品的缓存文件，不在启动时一次性读取整个大队列文件。 */
+export async function ensureItemFiles(batch: Batch, index: number): Promise<File[]> {
+  const item = batch.items[index];
+  if (!item) throw new MissingLocalFilesError("队列位置无效");
+  if (item.files.length > 0) return item.files;
+
+  const keys = fileKeys[index] ?? [];
+  if (!keys.length) {
+    throw new MissingLocalFilesError(
+      `第 ${index + 1} 首「${item.job.musicName}」未在本地缓存窗口内，请重新拖入原物料文件夹从当前位置继续（已完成作品会自动跳过）`,
+    );
+  }
+
+  const connection = await db();
+  const key = batchKey();
+  const tx = connection.transaction("files");
+  const store = tx.objectStore("files");
+  const loaded = await Promise.all(keys.map((fileIndex) => request<File | undefined>(store.get([key, fileIndex]))));
+  if (loaded.some((file) => !file)) {
+    fileKeys[index] = [];
+    throw new MissingLocalFilesError(
+      `第 ${index + 1} 首「${item.job.musicName}」本地缓存已失效，请重新拖入原物料文件夹续传`,
+    );
+  }
+  item.files = loaded as File[];
+  return item.files;
 }
 
 export async function loadBatch(): Promise<Batch | null> {
@@ -182,31 +324,30 @@ export async function loadBatch(): Promise<Batch | null> {
     connection.transaction("state").objectStore("state").get(key),
   );
   if (!saved) return null;
-  fileKeys = saved.items.map(item => item.fileKeys);
-  const tx = connection.transaction("files");
-  const unique = new Map<number, Promise<File>>();
+  fileKeys = saved.items.map((item) => item.fileKeys);
+  nextFileKeyId = 0;
   for (const keys of fileKeys) {
-    for (const index of keys) {
-      if (!unique.has(index)) unique.set(index, request(tx.objectStore("files").get([key, index])));
+    for (const fileKey of keys) {
+      if (fileKey >= nextFileKeyId) nextFileKeyId = fileKey + 1;
     }
   }
-  const items = await Promise.all(saved.items.map(async ({ fileKeys: keys, ...item }) => {
-    const files = await Promise.all(keys.map(index => unique.get(index)!));
-    if (files.some(file => !file)) throw new Error("本地素材缓存已失效，请重新拖入文件夹");
-    return { ...item, files };
-  }));
+  const items = saved.items.map(({ fileKeys: _keys, ...item }) => ({ ...item, files: [] as File[] }));
   return { ...saved, items };
 }
 
 export async function clearBatch(): Promise<void> {
-  const connection = await db();
-  const key = batchKey();
-  const tx = connection.transaction(["state", "files"], "readwrite");
-  const complete = done(tx);
-  tx.objectStore("state").delete(key);
-  tx.objectStore("files").delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]));
-  await complete;
-  fileKeys = [];
+  await serializeWrite(async () => {
+    const connection = await db();
+    const key = batchKey();
+    const tx = connection.transaction(["state", "files"], "readwrite");
+    const complete = done(tx);
+    tx.objectStore("state").delete(key);
+    tx.objectStore("files").delete(IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]));
+    await complete;
+    fileKeys = [];
+    nextFileKeyId = 0;
+    quotaDegraded = false;
+  });
 }
 
 const CREDIT_TABLE_KEY = "ks-pub-credit-table-v1";

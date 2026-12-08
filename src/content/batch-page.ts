@@ -6,6 +6,7 @@ import {
   LBL_COMPOSER,
   LBL_LYRICIST,
   LBL_MUSIC_NAME,
+  LIST_HASH,
   PANEL_ROOT_ID,
   RE_DUPLICATE_COMPOSITION,
   RE_SUBMIT_SUCCESS,
@@ -102,16 +103,57 @@ export function readFormFieldValues(): Record<string, string> {
   return result;
 }
 
-export function navigateToUploadPage(): void {
+export async function navigateToUploadPage(signal?: AbortSignal): Promise<void> {
   if (!isOnUploadPage()) {
     // 从列表页或首页切回上传页时仅改 hash，保活当前页面与流式扫描器。
     location.hash = UPLOAD_HASH;
     return;
   }
-  if (isOccupiedUploadForm()) {
-    // 当前上传页仍有残留内容（例如暂停重填或上次未重置），重载页面彻底复位表单；队列和文件由 IndexedDB 保留。
-    location.reload();
+  const oldForm = getForm();
+  if (!oldForm || isBlankUploadForm()) return;
+
+  // 优先尝试 Vue SPA 路由往返软复位表单，保留数千首内存文件句柄与后台流式扫描。
+  const abortSafeWait = async (ms: number) => {
+    if (signal?.aborted) {
+      if (!isOnUploadPage()) location.hash = UPLOAD_HASH;
+      signal.throwIfAborted();
+    }
+    if (signal) await wait(ms, signal);
+    else await new Promise<void>((resolve) => setTimeout(resolve, ms));
+  };
+
+  location.hash = LIST_HASH;
+  let unmounted = false;
+  try {
+    const unmountDeadline = Date.now() + 400;
+    while (Date.now() < unmountDeadline) {
+      const curForm = getForm();
+      if (!curForm || curForm !== oldForm) {
+        unmounted = true;
+        break;
+      }
+      await abortSafeWait(40);
+    }
+  } catch (error) {
+    if (!isOnUploadPage()) location.hash = UPLOAD_HASH;
+    throw error;
   }
+
+  location.hash = UPLOAD_HASH;
+  if (unmounted) {
+    const readyDeadline = Date.now() + 2_500;
+    while (Date.now() < readyDeadline) {
+      signal?.throwIfAborted();
+      if (isOnUploadPage() && getForm() && isBlankUploadForm()) {
+        recordDiag("info", "page", "FORM_SOFT_RESET", "SPA 路由软复位上传表单成功");
+        return;
+      }
+      await abortSafeWait(60);
+    }
+  }
+
+  recordDiag("info", "page", "FORM_HARD_RELOAD", "SPA 软复位未清空，回退刷新页面重置上传表单");
+  location.reload();
 }
 
 export async function waitForFreshUploadPage(signal: AbortSignal): Promise<void> {

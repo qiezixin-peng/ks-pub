@@ -466,7 +466,8 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/partFile") {
-    await drainBody(req); await new Promise((r) => setTimeout(r, 120));
+    await drainBody(req);
+    await new Promise((r) => setTimeout(r, activeScenario === "dual-zone-and-window" ? 4 : 120));
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ result: 1 }));
     return;

@@ -1,6 +1,7 @@
-// credit-table-bar.ts — 侧栏词曲表格（.xlsx）状态栏与独立导入/清除控件（持久化于 IndexedDB）。
-import { parseCreditTableFiles, type CreditTableIndex } from "../lib/credit-table";
+// credit-table-bar.ts — 接口①：独立词曲表格（.xlsx）拖放与选择区（持久化于 IndexedDB，换批可复用）。
+import { LEGACY_XLS_EXT, TABLE_EXT, parseCreditTableFiles, type CreditTableIndex } from "../lib/credit-table";
 import { clearCreditTable, loadCreditTable, saveCreditTable } from "./batch-store";
+import { captureDropSource, readTopLevelDropFiles, yieldScanTurn } from "./drop-files";
 
 export interface CreditTableBar {
   root: HTMLElement;
@@ -18,8 +19,17 @@ export function createCreditTableBar(opts: {
   const root = document.createElement("div");
   root.className = "ks-pub-table-bar";
 
+  const mainCol = document.createElement("div");
+  mainCol.className = "ks-pub-table-main";
+
+  const title = document.createElement("div");
+  title.className = "ks-pub-table-title";
+  title.textContent = "① 词曲表格（.xlsx，可选）";
+
   const info = document.createElement("div");
   info.className = "ks-pub-table-info";
+
+  mainCol.append(title, info);
 
   const actions = document.createElement("div");
   actions.className = "ks-pub-table-actions";
@@ -33,29 +43,33 @@ export function createCreditTableBar(opts: {
   const pickBtn = document.createElement("button");
   pickBtn.type = "button";
   pickBtn.className = "ks-pub-next";
-  pickBtn.textContent = "导入表格 (.xlsx)";
+  pickBtn.textContent = "导入表格";
 
   const clearBtn = document.createElement("button");
   clearBtn.type = "button";
   clearBtn.className = "ks-pub-next";
-  clearBtn.textContent = "清除表格";
+  clearBtn.textContent = "清除";
   clearBtn.hidden = true;
 
   actions.append(pickBtn, clearBtn, fileInput);
-  root.append(info, actions);
+  root.append(mainCol, actions);
 
   let current: CreditTableIndex | null = null;
+  let disabledState = false;
 
   const paintTable = (table: CreditTableIndex | null) => {
     current = table;
     if (table) {
       const names = table.fileNames.join("、");
-      info.textContent = `词曲表格：${names}（${table.rowCount} 条）`;
+      info.textContent = `已载入：${names}（${table.rowCount} 条，可拖入替换）`;
       info.title = `${names}（${table.rowCount} 条）；优先使用表格词曲，缺项回退 txt，再缺失填 /`;
+      pickBtn.textContent = "替换表格";
       clearBtn.hidden = false;
+      clearBtn.disabled = disabledState;
     } else {
-      info.textContent = "词曲表格：未导入（回退歌词 txt，缺项填 /）";
-      info.title = "可点击右侧导入 .xlsx 表格，或将表格与物料文件夹一同拖入";
+      info.textContent = "未导表（将回退歌词 txt，缺项填 /）；拖拽 .xlsx 到此处";
+      info.title = "仅接收 .xlsx 表格文件；物料文件夹请拖入下方「② 物料文件夹」区";
+      pickBtn.textContent = "导入表格";
       clearBtn.hidden = true;
     }
   };
@@ -66,13 +80,16 @@ export function createCreditTableBar(opts: {
   };
 
   const setDisabled = (disabled: boolean) => {
+    disabledState = disabled;
     pickBtn.disabled = disabled;
     clearBtn.disabled = disabled || !current;
     fileInput.disabled = disabled;
+    root.classList.toggle("is-disabled", disabled);
   };
 
   const importTableFiles = async (files: File[]): Promise<CreditTableIndex> => {
     info.textContent = "正在解析词曲表格…";
+    await yieldScanTurn();
     const parsed = await parseCreditTableFiles(files);
     await saveCreditTable(parsed);
     setTable(parsed);
@@ -90,6 +107,58 @@ export function createCreditTableBar(opts: {
     }
   };
 
+  const handleDropError = (error: unknown) => {
+    paintTable(current);
+    opts.onError(error instanceof Error ? error.message : String(error));
+  };
+
+  for (const name of ["dragenter", "dragover"]) {
+    root.addEventListener(name, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (disabledState || opts.isBusy()) return;
+      const dt = (e as DragEvent).dataTransfer;
+      if (dt) dt.dropEffect = "copy";
+      root.classList.add("is-dragover");
+    });
+  }
+
+  root.addEventListener("dragleave", (e) => {
+    e.stopPropagation();
+    const related = (e as DragEvent).relatedTarget as Node | null;
+    if (!related || !root.contains(related)) root.classList.remove("is-dragover");
+  });
+
+  root.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    root.classList.remove("is-dragover");
+    if (disabledState || opts.isBusy()) {
+      opts.onError("上传或扫描进行中，请稍后再导入表格。");
+      return;
+    }
+    const data = (e as DragEvent).dataTransfer;
+    if (!data) return;
+    const captured = captureDropSource(data);
+    void readTopLevelDropFiles(captured)
+      .then(async ({ files, hasDirectory }) => {
+        const xlsx = files.filter((file) => TABLE_EXT.test(file.name));
+        if (xlsx.length) {
+          await importTableFiles(xlsx);
+          return;
+        }
+        const legacy = files.filter((file) => LEGACY_XLS_EXT.test(file.name) && !TABLE_EXT.test(file.name));
+        if (legacy.length) {
+          throw new Error(`「${legacy[0]!.name}」为旧版 .xls 格式，请用 Excel / WPS 另存为 .xlsx 后再导入`);
+        }
+        if (hasDirectory) {
+          throw new Error("这里是词曲表格区，请仅拖入 .xlsx 文件；物料文件夹请拖入下方「② 物料文件夹」区");
+        }
+        throw new Error("词曲表格区仅支持 .xlsx 表格文件");
+      })
+      .catch(handleDropError);
+  });
+
   pickBtn.onclick = () => {
     if (opts.isBusy()) return;
     fileInput.click();
@@ -99,10 +168,7 @@ export function createCreditTableBar(opts: {
     const files = [...(fileInput.files ?? [])];
     fileInput.value = "";
     if (!files.length) return;
-    void importTableFiles(files).catch((error) => {
-      setTable(current);
-      opts.onError(error instanceof Error ? error.message : String(error));
-    });
+    void importTableFiles(files).catch(handleDropError);
   });
 
   clearBtn.onclick = () => {

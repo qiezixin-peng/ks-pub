@@ -11,6 +11,13 @@ export class DuplicateCompositionError extends Error {
   }
 }
 
+export class MissingLocalFilesError extends Error {
+  constructor(message = "刷新后仅缓存最近待传作品，请重新拖入原物料文件夹从当前进度继续（已提交的会自动跳过）") {
+    super(message);
+    this.name = "MissingLocalFilesError";
+  }
+}
+
 export type BatchPhase = "ready" | "navigating" | "filling" | "review" | "submitting" | "waiting" | "done";
 
 export interface Batch {
@@ -62,9 +69,64 @@ export interface SubmitOpts {
 export interface BatchDriver {
   save: (batch: Batch) => Promise<void>;
   freshPage: () => Promise<void>;
-  navigate: () => void;
+  navigate: () => void | Promise<void>;
   fill: (item: PublishQueueItem) => Promise<{ needsManual?: string } | void>;
   submit: (opts: SubmitOpts) => Promise<void>;
+}
+
+/** 当前项缺少本地文件缓存且队列未结束时，允许用户直接重拖原目录原地续传。 */
+export function canRehydrateBatch(
+  batch: Batch | null | undefined,
+  currentNeedsFiles: boolean,
+): boolean {
+  return Boolean(batch && batch.phase !== "done" && currentNeedsFiles);
+}
+
+export interface RehydrateResult {
+  rehydrated: number;
+  skippedCompleted: number;
+  added: number;
+}
+
+/** 按稳定条目 ID 原地回填待上传文件句柄，已提交或已跳过的作品保持完成态跳过。 */
+export function rehydrateItemsIntoBatch(
+  batch: Batch,
+  incomingItems: PublishQueueItem[],
+): RehydrateResult {
+  const byId = new Map<string, PublishQueueItem>();
+  for (const item of batch.items) byId.set(item.id, item);
+
+  let rehydrated = 0;
+  let skippedCompleted = 0;
+  let added = 0;
+  for (const incoming of incomingItems) {
+    const existing = byId.get(incoming.id);
+    if (!existing) {
+      batch.items.push(incoming);
+      byId.set(incoming.id, incoming);
+      added++;
+      continue;
+    }
+    if (existing.status === "submitted" || existing.status === "skipped") {
+      skippedCompleted++;
+      continue;
+    }
+    if (existing.files.length === 0 && incoming.files.length > 0) {
+      existing.files = incoming.files;
+      existing.job = incoming.job;
+      if (existing.status === "failed") existing.status = "pending";
+      rehydrated++;
+    }
+  }
+  if (batch.index < batch.items.length) {
+    const current = batch.items[batch.index];
+    if (current && current.files.length > 0 && current.status !== "submitted" && current.status !== "skipped") {
+      if (batch.phase === "waiting" || (batch.paused && batch.phase === "ready")) {
+        batch.phase = "ready";
+      }
+    }
+  }
+  return { rehydrated, skippedCompleted, added };
 }
 
 /** 仅允许操作者显式核实未提交后重填当前首，避免不确定结果被自动重试。 */
@@ -118,7 +180,7 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
       batch.message = `准备第 ${batch.index + 1}/${batch.items.length} 首`;
       await save();
       check();
-      driver.navigate();
+      await driver.navigate();
       return;
     }
 
@@ -178,7 +240,7 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
         batch.phase = "navigating";
         await save();
         check();
-        driver.navigate();
+        await driver.navigate();
       }
     }
   } catch (error) {
@@ -195,7 +257,7 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
           ? "已处理当前已识别作品，等待后续项目扫描…"
           : `作品已存在，已跳过，准备第 ${batch.index + 1}/${batch.items.length} 首`;
       await save();
-      if (batch.phase === "navigating" && !signal.aborted && !batch.paused) driver.navigate();
+      if (batch.phase === "navigating" && !signal.aborted && !batch.paused) await driver.navigate();
       return;
     }
 
@@ -203,7 +265,11 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
     batch.message = signal.aborted
       ? signal.reason instanceof Error ? signal.reason.message : "已暂停；当前页面及进度保留"
       : (error as Error).message;
-    if (batch.phase === "filling") {
+    if (error instanceof MissingLocalFilesError && batch.phase === "filling") {
+      batch.phase = "ready";
+      const item = batch.items[batch.index];
+      if (item && item.status === "running") item.status = "pending";
+    } else if (batch.phase === "filling") {
       const item = batch.items[batch.index];
       if (item) item.status = "failed";
     }

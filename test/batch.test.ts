@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import {
   CURRENT_BATCH_FORMAT_VERSION,
   DuplicateCompositionError,
+  MissingLocalFilesError,
   canAppendImport,
+  canRehydrateBatch,
   findManualInterventionIssues,
   prepareCurrentRetry,
   prepareCurrentSkip,
+  rehydrateItemsIntoBatch,
   releaseWaitingBatch,
   requireCurrentFormat,
   runBatch,
@@ -205,4 +208,51 @@ test("缺失必填项或空歌词时填完可用信息后暂停提示人工处�
     ),
     ["缺少词作者", "缺少曲作者"],
   );
+});
+
+test("异步 navigate、MissingLocalFilesError 断点暂停与 rehydrateItemsIntoBatch 续传回填", async () => {
+  const b = makeBatch(true, false);
+  b.phase = "navigating";
+  const events: string[] = [];
+  const { port, signal } = makeDriver(b);
+  port.navigate = async () => {
+    await new Promise((r) => setTimeout(r, 5));
+    events.push("async-nav");
+  };
+
+  // 1) MissingLocalFilesError 发生在填充前：应暂停在 ready + pending，而不是 marked failed
+  port.fill = async () => {
+    throw new MissingLocalFilesError("第 1 首未在本地缓存窗口内");
+  };
+  await runBatch(b, port, signal);
+  assert.equal(b.paused, true);
+  assert.equal(b.phase, "ready");
+  assert.equal(b.items[0]?.status, "pending");
+  assert.match(b.message, /未在本地缓存窗口内/);
+  assert.equal(canRehydrateBatch(b, true), true);
+  assert.equal(canRehydrateBatch(b, false), false);
+
+  // 2) rehydrateItemsIntoBatch：跳过已完成项，回填缺失项文件，并追加新发现的尾项
+  const freshItems = makeBatch(true, false).items;
+  b.items[0]!.status = "submitted";
+  b.items[0]!.files = [];
+  b.items[1]!.files = [];
+  b.index = 1;
+  b.paused = true;
+  b.phase = "ready";
+
+  const extra = { ...freshItems[0]!, id: "item-extra" };
+  const res = rehydrateItemsIntoBatch(b, [...freshItems, extra]);
+  assert.equal(res.skippedCompleted, 1);
+  assert.equal(res.rehydrated, 1);
+  assert.equal(res.added, 1);
+  assert.equal(b.items[0]!.files.length, 0);
+  assert.equal(b.items[1]!.files.length, 3);
+
+  // 3) 异步 navigate 成功执行
+  b.paused = false;
+  b.phase = "ready";
+  port.fill = async () => undefined;
+  await runBatch(b, port, signal);
+  assert.deepEqual(events, ["async-nav"]);
 });

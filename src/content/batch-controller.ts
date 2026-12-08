@@ -1,43 +1,20 @@
 import {
-  CURRENT_BATCH_FORMAT_VERSION,
-  batchCompletionMessage,
-  findManualInterventionIssues,
-  prepareCurrentRetry,
-  prepareCurrentSkip,
-  releaseWaitingBatch,
-  requireCurrentFormat,
-  runBatch,
-  validateBatch,
+  CURRENT_BATCH_FORMAT_VERSION, batchCompletionMessage, findManualInterventionIssues,
+  prepareCurrentRetry, prepareCurrentSkip, rehydrateItemsIntoBatch, releaseWaitingBatch,
+  requireCurrentFormat, runBatch, validateBatch,
 } from "../lib/batch";
 import type { Batch } from "../lib/batch";
 import type { LogLine, PublishQueueItem } from "../lib/types";
 import { isExtensionContextInvalidated } from "./memory";
-import { appendBatchFiles, clearBatch, loadBatch, saveBatch } from "./batch-store";
-import {
-  isBlankUploadForm,
-  isOnUploadPage,
-  navigateToUploadPage,
-  submitAndWait,
-  waitForFreshUploadPage,
-} from "./batch-page";
+import { appendBatchFiles, clearBatch, ensureItemFiles, itemNeedsLocalFiles, loadBatch, saveBatch, setStorageWarningHandler } from "./batch-store";
+import { isBlankUploadForm, isOccupiedUploadForm, isOnUploadPage, navigateToUploadPage, submitAndWait, waitForFreshUploadPage } from "./batch-page";
 import { runPublish } from "./publish";
-import {
-  recordDiag,
-  recordError,
-  recordXhrTrace,
-  setDiagRuntimeState,
-  type XhrTraceEntry,
-} from "./diagnostics";
+import { recordDiag, recordError, recordXhrTrace, setDiagRuntimeState, type XhrTraceEntry } from "./diagnostics";
 import { SEL_FORM, UPLOAD_HASH, XHR_TRACE_EVENT } from "./sitemap";
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("message", (event) => {
-    if (
-      event.source === window &&
-      event.origin === location.origin &&
-      event.data?.type === XHR_TRACE_EVENT &&
-      event.data?.trace
-    ) {
+    if (event.source === window && event.origin === location.origin && event.data?.type === XHR_TRACE_EVENT && event.data?.trace) {
       recordXhrTrace(event.data.trace as XhrTraceEntry);
     }
   });
@@ -55,17 +32,23 @@ function setHumanAction(message: string): void {
 
 export const logs: LogLine[] = [];
 const updates = new EventTarget();
+const knownItemIds = new Set<string>();
 let aborter: AbortController | null = null;
 let initialized: Promise<void> | undefined;
 let persistence: Promise<void> = Promise.resolve();
 let executeRequested = false;
 
+setStorageWarningHandler((detail) => recordDiag("warn", "controller", "IDB_QUOTA_DEGRADED", detail));
+
+function syncKnownItemIds(batch: Batch | null): void {
+  knownItemIds.clear();
+  if (!batch) return;
+  for (const item of batch.items) knownItemIds.add(item.id);
+}
+
 function persist<T>(operation: () => Promise<T>): Promise<T> {
   const result = persistence.then(operation, operation);
-  persistence = result.then(
-    () => undefined,
-    () => undefined,
-  );
+  persistence = result.then(() => undefined, () => undefined);
   return result;
 }
 
@@ -77,10 +60,7 @@ async function withPublisherLock(fn: (acquired: boolean) => Promise<void>): Prom
   try {
     await navigator.locks.request("ks-pub-publisher", { ifAvailable: true }, (lock) => fn(Boolean(lock)));
   } catch (error) {
-    if (error instanceof DOMException && (error.name === "SecurityError" || error.name === "NotSupportedError")) {
-      await fn(true);
-      return;
-    }
+    if (error instanceof DOMException && (error.name === "SecurityError" || error.name === "NotSupportedError")) { await fn(true); return; }
     throw error;
   }
 }
@@ -107,6 +87,10 @@ export function subscribe(listener: () => void): void {
   updates.addEventListener("change", listener);
 }
 
+const STAGE_NAMES: Record<string, string> = {
+  fields: "填写文本信息", screenshot: "上传播放器截图", audio: "上传音频", lyric: "上传歌词", review: "终检完成",
+};
+
 function log(line: LogLine): void {
   logs.push(line);
   if (logs.length > 150) logs.shift();
@@ -131,6 +115,7 @@ export function initializeBatch(): Promise<void> {
           return;
         }
         currentBatch = await loadBatch();
+        syncKnownItemIds(currentBatch);
         if (currentBatch && isExtensionContextInvalidated(currentBatch.message)) {
           await clearBatch();
           currentBatch = null;
@@ -154,9 +139,15 @@ export function initializeBatch(): Promise<void> {
           if (blankRecover) {
             const item = currentBatch.items[currentBatch.index];
             if (item) item.status = "pending";
-            currentBatch.phase = "navigating";
-            currentBatch.paused = false;
-            currentBatch.message = `检测到空白上传页，自动重新上传第 ${currentBatch.index + 1}/${currentBatch.items.length} 首`;
+            if (itemNeedsLocalFiles(currentBatch, currentBatch.index)) {
+              currentBatch.phase = "ready";
+              currentBatch.paused = true;
+              currentBatch.message = `第 ${currentBatch.index + 1} 首未在本地缓存窗口内，请重新拖入原物料文件夹从当前进度继续`;
+            } else {
+              currentBatch.phase = "navigating";
+              currentBatch.paused = false;
+              currentBatch.message = `检测到空白上传页，自动重新上传第 ${currentBatch.index + 1}/${currentBatch.items.length} 首`;
+            }
             await save(currentBatch);
           } else if (!currentBatch.paused) {
             currentBatch.paused = true;
@@ -210,11 +201,12 @@ async function execute(): Promise<void> {
             await save(next);
             markProgress();
           },
-          navigate: navigateToUploadPage,
+          navigate: () => navigateToUploadPage(signal),
           freshPage: () => waitForFreshUploadPage(signal),
           fill: async (item) => {
             logs.length = 0;
             markProgress();
+            await ensureItemFiles(batch, batch.index);
             const lyricFile = item.job.lyricFileIndex >= 0 ? item.files[item.job.lyricFileIndex] : undefined;
             const manualIssues = findManualInterventionIssues(item.job, lyricFile);
             let result;
@@ -223,20 +215,10 @@ async function execute(): Promise<void> {
                 files: item.files,
                 signal,
                 manualIssues,
-                log: (line) => {
-                  markProgress();
-                  log(line);
-                },
+                log: (line) => { markProgress(); log(line); },
                 onStep: (step) => {
                   markProgress();
-                  const stageNames: Record<string, string> = {
-                    fields: "填写文本信息",
-                    screenshot: "上传播放器截图",
-                    audio: "上传音频",
-                    lyric: "上传歌词",
-                    review: "终检完成",
-                  };
-                  batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${stageNames[step] ?? step}`;
+                  batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${STAGE_NAMES[step] ?? step}`;
                   changed();
                 },
                 onProgress: (detail) => {
@@ -271,24 +253,19 @@ async function execute(): Promise<void> {
 }
 
 function requestExecute(): void {
-  if (busy) {
-    executeRequested = true;
-    return;
-  }
-  void execute();
+  if (busy) executeRequested = true;
+  else void execute();
 }
 
 async function prepareUploadRouteForNewQueue(): Promise<void> {
-  if (isOnUploadPage() && isBlankUploadForm()) return;
-  if (!isOnUploadPage()) {
-    location.hash = UPLOAD_HASH;
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      if (isOnUploadPage() && document.querySelector(SEL_FORM)) return;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    throw new Error("未能打开快手词曲上传页，请检查登录状态后重试");
+  if (isOnUploadPage() && document.querySelector(SEL_FORM)) return;
+  if (!isOnUploadPage()) location.hash = UPLOAD_HASH;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (isOnUploadPage() && document.querySelector(SEL_FORM)) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  throw new Error("未能打开快手词曲上传页，请检查登录状态后重试");
 }
 
 export async function startBatch(
@@ -313,7 +290,7 @@ export async function startBatch(
   }
 
   if (busy) throw new Error("上传器正在收尾，请稍后再加入下一批文件");
-  if (isOnUploadPage() && !isBlankUploadForm() && currentBatch?.phase !== "done") {
+  if (isOnUploadPage() && isOccupiedUploadForm() && currentBatch?.phase !== "done") {
     throw new Error("当前页面已有未清空的填写内容，请先处理或刷新空白上传页后再拖入");
   }
 
@@ -338,16 +315,12 @@ export async function startBatch(
     await withPublisherLock(async (acquired) => {
       if (!acquired) throw new Error("另一个标签页正在运行上传任务，请先在那里暂停");
       const saved = await loadBatch();
-      if (saved && saved.phase !== "done") {
-        throw new Error("本标签页已有未完成队列，请刷新页面读取最新进度后处理");
-      }
+      if (saved && saved.phase !== "done") throw new Error("本标签页已有未完成队列，请刷新页面读取最新进度后处理");
       await persist(() => saveBatch(batch, true));
       currentBatch = batch;
+      syncKnownItemIds(batch);
     });
-  } finally {
-    busy = false;
-    changed();
-  }
+  } finally { busy = false; changed(); }
   void execute();
 }
 
@@ -359,8 +332,12 @@ export async function appendBatchItems(items: PublishQueueItem[]): Promise<void>
     throw new Error("当前没有可追加的扫描队列");
   }
   requireCurrentFormat(batch);
-  const existing = new Set(batch.items.map((item) => item.id));
-  const additions = items.filter((item) => !existing.has(item.id));
+  const additions: PublishQueueItem[] = [];
+  for (const item of items) {
+    if (knownItemIds.has(item.id)) continue;
+    knownItemIds.add(item.id);
+    additions.push(item);
+  }
   if (!additions.length) return;
   const startIndex = batch.items.length;
   batch.items.push(...additions);
@@ -467,10 +444,39 @@ export async function discardBatch(): Promise<void> {
     if (!acquired) throw new Error("另一个标签页正在上传，不能清除它使用的队列");
     await persist(() => clearBatch());
     currentBatch = null;
+    knownItemIds.clear();
     logs.length = 0;
     notice = "";
     lastDiagStep = "";
     recordDiag("info", "controller", "BATCH_CLEARED", "本地队列已清除");
     changed();
   });
+}
+
+export function needsLocalFilesForCurrent(): boolean {
+  return Boolean(currentBatch && itemNeedsLocalFiles(currentBatch, currentBatch.index));
+}
+
+export async function rehydrateBatchItems(
+  items: PublishQueueItem[],
+): Promise<{ rehydrated: number; skippedCompleted: number; added: number; resumed: boolean }> {
+  if (!items.length) return { rehydrated: 0, skippedCompleted: 0, added: 0, resumed: false };
+  const batch = currentBatch;
+  if (!batch || batch.phase === "done") throw new Error("当前没有可续传的队列");
+  requireCurrentFormat(batch);
+  const res = rehydrateItemsIntoBatch(batch, items);
+  for (const item of items) knownItemIds.add(item.id);
+  let resumed = false;
+  if (!itemNeedsLocalFiles(batch, batch.index) && batch.paused && batch.phase === "ready") {
+    batch.paused = false;
+    notice = "";
+    batch.message = `已恢复第 ${batch.index + 1}/${batch.items.length} 首素材，继续上传…`;
+    resumed = true;
+  }
+  if (res.rehydrated > 0 || res.added > 0 || resumed) {
+    await persist(() => appendBatchFiles(batch, 0));
+    changed();
+    if (resumed) requestExecute();
+  }
+  return { ...res, resumed };
 }

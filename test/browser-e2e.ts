@@ -1,7 +1,7 @@
 // Browser integration harness for ks-pub: runs real sidebar/panel/controller/IndexedDB/publish/batch-page/observer
 // against a local mock of https://musicbiz.kuaishou.com/#/work/composition/upload served by scripts/test-browser.mjs.
 import { currentBatch, humanAction, logs, notice, subscribe } from "../src/content/batch-controller";
-import { clearBatch } from "../src/content/batch-store";
+import { batchKey, clearBatch, clearCreditTable } from "../src/content/batch-store";
 import { buildPublishPanel } from "../src/content/publish-panel";
 import { PANEL_ROOT_ID } from "../src/content/sitemap";
 
@@ -66,12 +66,116 @@ OP：丁登音乐
 推窗轻嗅晨风凉 檐下新燕啄泥忙
 一抹春妆赴春光`;
 
+function buildMinimalXlsx(rows: string[][]): File {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const colName = (c: number) => String.fromCharCode(65 + c);
+  const sheetRows = rows
+    .map(
+      (cols, r) =>
+        `<row r="${r + 1}">${cols
+          .map((v, c) => `<c r="${colName(c)}${r + 1}" t="inlineStr"><is><t>${esc(v)}</t></is></c>`)
+          .join("")}</row>`,
+    )
+    .join("");
+  const files: Array<{ name: string; content: string }> = [
+    {
+      name: "[Content_Types].xml",
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+    },
+    {
+      name: "_rels/.rels",
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    },
+    {
+      name: "xl/workbook.xml",
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    },
+    {
+      name: "xl/_rels/workbook.xml.rels",
+      content:
+        '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+    },
+    {
+      name: "xl/worksheets/sheet1.xml",
+      content: `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows}</sheetData></worksheet>`,
+    },
+  ];
+  const enc = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+  for (const f of files) {
+    const nameBytes = enc.encode(f.name);
+    const data = enc.encode(f.content);
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const ldv = new DataView(lh.buffer);
+    ldv.setUint32(0, 0x04034b50, true);
+    ldv.setUint16(4, 20, true);
+    ldv.setUint32(18, data.length, true);
+    ldv.setUint32(22, data.length, true);
+    ldv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+    localParts.push(lh, data);
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(ch.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint32(20, data.length, true);
+    cdv.setUint32(24, data.length, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+    centralParts.push(ch);
+    offset += lh.length + data.length;
+  }
+  const cdSize = centralParts.reduce((s, a) => s + a.length, 0);
+  const eocd = new Uint8Array(22);
+  const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint16(8, files.length, true);
+  edv.setUint16(10, files.length, true);
+  edv.setUint32(12, cdSize, true);
+  edv.setUint32(16, offset, true);
+  const total = offset + cdSize + 22;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+  return new File([out], "credits.xlsx", {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+}
+
+async function countIdbCachedFiles(tabKey: string): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const req = indexedDB.open("ks-pub-batches", 1);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const range = IDBKeyRange.bound([tabKey, 0], [tabKey, Number.MAX_SAFE_INTEGER]);
+      const countReq = db.transaction("files").objectStore("files").count(range);
+      countReq.onerror = () => reject(countReq.error);
+      countReq.onsuccess = () => {
+        db.close();
+        resolve(countReq.result);
+      };
+    };
+  });
+}
+
 async function main(): Promise<void> {
   const initKey = `ks-e2e-started:${scenario}`;
   const isFirstLoad = sessionStorage.getItem(initKey) !== "1";
   if (isFirstLoad) {
     sessionStorage.setItem(initKey, "1");
     await clearBatch();
+    await clearCreditTable();
     localStorage.clear();
   }
   if (!location.hash.includes("/work/composition/upload")) {
@@ -101,10 +205,18 @@ async function main(): Promise<void> {
 
   let finished = false;
   let lastManualIndex = -1;
+  let maxWindowFiles = 0;
+  let sampledAtIdx = -1;
   subscribe(() => {
     if (finished) return;
     const b = currentBatch;
     if (!b) return;
+    if (scenario === "dual-zone-and-window" && b.phase === "filling" && b.index !== sampledAtIdx) {
+      sampledAtIdx = b.index;
+      void countIdbCachedFiles(batchKey()).then((n) => {
+        if (n > maxWindowFiles) maxWindowFiles = n;
+      });
+    }
 
     if (scenario === "audio-fail" || scenario === "non-square-screenshot") {
       if (b.paused && b.phase === "filling") {
@@ -220,12 +332,107 @@ async function main(): Promise<void> {
             statuses: b.items.map((i) => i.status),
             submissions: resp.submissions,
           };
+          return;
+        }
+        if (scenario === "dual-zone-and-window") {
+          const domCards = panel.querySelectorAll(".ks-pub-song").length;
+          const pagerVisible = Boolean(panel.querySelector(".ks-pub-queue-pager"));
+          const idbFileCount = await countIdbCachedFiles(batchKey());
+          const allReleased = b.items.every((i) => i.status === "submitted" && i.files.length === 0);
+          const creditsFromTable = resp.submissions.every(
+            (s: Record<string, unknown>) => s.lyricist === "表词作者" && s.composer === "表曲作者",
+          );
+          window.testResult = {
+            ok:
+              b.items.length === 60 &&
+              allReleased &&
+              domCards <= 50 &&
+              pagerVisible &&
+              idbFileCount === 0 &&
+              maxWindowFiles <= 75 &&
+              resp.submissions.length === 60 &&
+              creditsFromTable,
+            scenario,
+            itemCount: b.items.length,
+            domCards,
+            pagerVisible,
+            idbFileCount,
+            maxWindowFiles,
+            submissionsCount: resp.submissions.length,
+            creditsFromTable,
+          };
         }
       })();
     }
   });
 
   if (!isFirstLoad) return;
+
+  if (scenario === "dual-zone-and-window") {
+    const tableZone = panel.querySelector(".ks-pub-table-bar")!;
+    // 1) 误拖文件夹到表格区：绝不递归目录，立即提示错误
+    let dirRecursed = false;
+    const guardDir = {
+      name: "误拖物料目录",
+      isDirectory: true,
+      isFile: false,
+      createReader: () => {
+        dirRecursed = true;
+        return { readEntries: (cb: (entries: unknown[]) => void) => cb([]) };
+      },
+    };
+    const badDrop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(badDrop, "dataTransfer", {
+      value: { items: [{ kind: "file", type: "", webkitGetAsEntry: () => guardDir }], files: [] },
+    });
+    tableZone.dispatchEvent(badDrop);
+    await new Promise((r) => setTimeout(r, 50));
+    assert(!dirRecursed, "表格区误拖目录时不应递归遍历");
+    assert(
+      /请仅拖入 \.xlsx 文件/.test(panel.querySelector(".ks-pub-logline.err")?.textContent ?? ""),
+      "表格区误拖目录未提示正确引导",
+    );
+
+    // 2) 向表格区独立拖入 60 首 .xlsx
+    const rows: string[][] = [["歌曲名称", "歌手名", "词作者", "曲作者"]];
+    const sharedShot = await makePngFile("base.png", 800, 800);
+    const songs60: string[] = [];
+    for (let i = 1; i <= 60; i++) {
+      const song = `批量曲${String(i).padStart(3, "0")}`;
+      songs60.push(song);
+      rows.push([song, "测试歌手", "表词作者", "表曲作者"]);
+    }
+    const xlsxFile = buildMinimalXlsx(rows);
+    const xlsxDrop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(xlsxDrop, "dataTransfer", {
+      value: { items: [{ kind: "file", type: "", webkitGetAsEntry: () => makeFakeEntry(xlsxFile.name, xlsxFile) }], files: [] },
+    });
+    tableZone.dispatchEvent(xlsxDrop);
+    for (let t = 0; t < 40; t++) {
+      if ((panel.querySelector(".ks-pub-table-info")?.textContent ?? "").includes("60 条")) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert(
+      (panel.querySelector(".ks-pub-table-info")?.textContent ?? "").includes("60 条"),
+      "表格区未能独立解析 60 条 .xlsx",
+    );
+
+    // 3) 向物料区拖入 60 首无歌词署名的目录，检验分页与即传即释
+    const songDirs60 = songs60.map((song) =>
+      makeFakeDir(`测试歌手-${song}`, [
+        makeFakeEntry(`${song}.png`, new File([sharedShot], `${song}.png`, { type: "image/png" })),
+        makeFakeEntry(`${song}.wav`, new File(["RIFF-fake-wav-audio-1234"], `${song}.wav`, { type: "audio/wav" })),
+        makeFakeEntry(`${song}.txt`, new File(["纯粹歌词正文\n没有词曲头部\n"], `${song}.txt`, { type: "text/plain" })),
+      ]),
+    );
+    const root60 = makeFakeDir("【快手】60首批", songDirs60);
+    const matDrop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(matDrop, "dataTransfer", {
+      value: { items: [{ kind: "file", type: "", webkitGetAsEntry: () => root60 }], files: [] },
+    });
+    panel.querySelector(".ks-pub-drop")!.dispatchEvent(matDrop);
+    return;
+  }
 
   // 构造虚拟文件夹并触发 drop 导入
   const songs =

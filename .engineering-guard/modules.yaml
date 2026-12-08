@@ -79,6 +79,7 @@ modules:
     paths:
       - src/content/memory.ts
       - src/content/drop-files.ts
+      - src/content/batch-importer.ts
       - src/content/batch-store.ts
       - src/content/batch-controller.ts
     depends_on:
