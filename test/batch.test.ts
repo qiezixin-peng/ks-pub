@@ -4,6 +4,7 @@ import {
   CURRENT_BATCH_FORMAT_VERSION,
   DuplicateCompositionError,
   MissingLocalFilesError,
+  applyCreditTableToBatch,
   canAppendImport,
   canRehydrateBatch,
   findManualInterventionIssues,
@@ -14,6 +15,7 @@ import {
   requireCurrentFormat,
   runBatch,
 } from "../src/lib/batch.ts";
+import { normalizeMatchKey, type CreditTableIndex } from "../src/lib/credit-table.ts";
 import type { Batch, BatchDriver, SubmitOpts } from "../src/lib/batch.ts";
 import { parseBatchJobs } from "../src/lib/parseJob.ts";
 
@@ -262,4 +264,31 @@ test("异步 navigate、MissingLocalFilesError 断点暂停与 rehydrateItemsInt
   port.fill = async () => undefined;
   await runBatch(b, port, signal);
   assert.deepEqual(events, ["async-nav"]);
+});
+
+test("applyCreditTableToBatch 仅更新未提交/未跳过曲目，保留已提交项", () => {
+  const b = makeBatch(true, false);
+  b.items[0]!.status = "submitted";
+  b.items[1]!.status = "pending";
+
+  const k0 = `${normalizeMatchKey("歌手A")}||${normalizeMatchKey("甲")}`;
+  const k1 = `${normalizeMatchKey("歌手A")}||${normalizeMatchKey("乙")}`;
+  const table: CreditTableIndex = {
+    fileNames: ["batch.xlsx"],
+    rowCount: 2,
+    updatedAt: 2,
+    byArtistFullTitle: {
+      [k0]: { lyricist: "新词0", composer: "新曲0" },
+      [k1]: { lyricist: "新词1", composer: "新曲1" },
+    },
+    byArtistBaseTitle: {},
+    byFullTitle: {},
+    byBaseTitle: {},
+  };
+
+  assert.equal(applyCreditTableToBatch(b, table), 1);
+  assert.equal(b.items[0]!.job.lyricist, "作者A");
+  assert.equal(b.items[1]!.job.lyricist, "新词1");
+  assert.equal(b.items[1]!.job.composer, "新曲1");
+  assert.equal(b.items[1]!.job.creditSource, "表格");
 });

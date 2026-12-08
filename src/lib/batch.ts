@@ -1,6 +1,8 @@
+import type { CreditTableIndex } from "./credit-table.ts";
 import {
   AUDIO_EXT, IMG_EXT, LYRIC_EXT,
   MAX_AUDIO_BYTES, MAX_FIELD_LEN, MAX_IMAGE_BYTES, MAX_LYRIC_BYTES,
+  applyCreditTableToJob,
 } from "./parseJob.ts";
 import type { CompositionJob, PublishQueueItem } from "./types.ts";
 
@@ -31,6 +33,8 @@ export interface Batch {
   finishToList: boolean;
   message: string;
   scanComplete?: boolean;
+  /** 未导表拖入物料时的门控状态：须补导表格或用户点击确认后才开传。 */
+  awaitingTableConfirm?: boolean;
 }
 
 export const CURRENT_BATCH_FORMAT_VERSION = 1;
@@ -139,6 +143,19 @@ export function prepareCurrentRetry(batch: Batch): void {
   item.status = "pending";
   batch.phase = "ready";
   batch.message = "已确认当前首尚未提交，准备重新填写";
+}
+
+/** 用新表格（或清空表格）重算队列中全部未提交/未跳过曲目的词曲署名，返回发生变化的条目数。 */
+export function applyCreditTableToBatch(
+  batch: Batch,
+  creditTable: CreditTableIndex | null | undefined,
+): number {
+  let updated = 0;
+  for (const item of batch.items) {
+    if (item.status === "submitted" || item.status === "skipped") continue;
+    if (applyCreditTableToJob(item.job, creditTable)) updated++;
+  }
+  return updated;
 }
 
 /** 人工决定放弃并跳过当前待处理作品，继续处理队列下一首。 */

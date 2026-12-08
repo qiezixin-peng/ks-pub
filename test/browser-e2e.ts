@@ -210,6 +210,10 @@ async function main(): Promise<void> {
   const promptKey = `ks-e2e-prompts:${scenario}`;
   if (isFirstLoad) sessionStorage.removeItem(promptKey);
   let handlingPrompt = false;
+  let confirmingNoTable = false;
+  let lateTableInjected = false;
+  const gateCheckKey = `ks-e2e-gate:${scenario}`;
+  if (isFirstLoad) sessionStorage.removeItem(gateCheckKey);
   const clickPromptBtn = (label: string, onReady: () => void, tries = 0): void => {
     const btn = [...panel.querySelectorAll<HTMLButtonElement>("button")].find((el) => el.textContent?.includes(label));
     if (btn && !btn.disabled) {
@@ -256,6 +260,59 @@ async function main(): Promise<void> {
             submissionsCount: resp.submissions.length,
           };
         })();
+      }
+      return;
+    }
+
+    if (scenario === "table-gate-and-late-xlsx") {
+      if (b.paused && b.awaitingTableConfirm) {
+        if (!lateTableInjected) {
+          lateTableInjected = true;
+          setTimeout(() => {
+            void (async () => {
+              const runBtn = panel.querySelector<HTMLButtonElement>(".ks-pub-run");
+              const tableInput = panel.querySelector<HTMLInputElement>(".ks-pub-table-input");
+              const pickBtn = panel.querySelector<HTMLButtonElement>(".ks-pub-table-bar button");
+              const humanText = panel.querySelector(".ks-pub-human")?.textContent ?? "";
+              const preState = await fetch("/__e2e/state").then((r) => r.json());
+              const firstSummary = panel.querySelector<HTMLElement>(".ks-pub-song summary");
+              firstSummary?.click();
+              await new Promise((r) => setTimeout(r, 30));
+              const preCardText = panel.querySelector(".ks-pub-song")?.textContent ?? "";
+              const preGateChecks = {
+                humanHasNotice: /尚未导入词曲表格/.test(humanText),
+                confirmBtnReady: Boolean(runBtn && !runBtn.disabled && runBtn.textContent?.includes("确认无表格，直接开传")),
+                tableBarUnlocked: Boolean(tableInput && !tableInput.disabled && pickBtn && !pickBtn.disabled),
+                zeroSubBeforeTable: Array.isArray(preState.submissions) && preState.submissions.length === 0,
+                preCardHasSlash: preCardText.includes("词作者：/") && preCardText.includes("曲作者：/"),
+              };
+              sessionStorage.setItem(gateCheckKey, JSON.stringify(preGateChecks));
+
+              const rows: string[][] = [["歌曲名称", "歌手名", "词作者", "曲作者"]];
+              for (let i = 1; i <= 10; i++) {
+                rows.push([`延迟曲${String(i).padStart(3, "0")}`, "测试歌手", "迟来词作者", "迟来曲作者"]);
+              }
+              const xlsxFile = buildMinimalXlsx(rows);
+              const xlsxDrop = new Event("drop", { bubbles: true, cancelable: true });
+              Object.defineProperty(xlsxDrop, "dataTransfer", {
+                value: {
+                  items: [{ kind: "file", type: "", webkitGetAsEntry: () => makeFakeEntry(xlsxFile.name, xlsxFile) }],
+                  files: [],
+                },
+              });
+              panel.querySelector(".ks-pub-table-bar")!.dispatchEvent(xlsxDrop);
+            })();
+          }, 120);
+        }
+        return;
+      }
+      if (b.phase !== "done") return;
+    }
+
+    if (scenario !== "table-gate-and-late-xlsx" && b.paused && b.awaitingTableConfirm) {
+      if (!confirmingNoTable) {
+        confirmingNoTable = true;
+        setTimeout(() => clickPromptBtn("确认无表格，直接开传", () => { confirmingNoTable = false; }), 25);
       }
       return;
     }
@@ -439,6 +496,42 @@ async function main(): Promise<void> {
           };
           return;
         }
+        if (scenario === "table-gate-and-late-xlsx") {
+          const preGateChecks = JSON.parse(sessionStorage.getItem(gateCheckKey) || "{}");
+          const firstCard = panel.querySelector(".ks-pub-song");
+          if (firstCard && !(firstCard as HTMLDetailsElement).open) {
+            firstCard.querySelector<HTMLElement>("summary")?.click();
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const postCardText = firstCard?.textContent ?? "";
+          const metaText = panel.querySelector(".ks-pub-batch-meta")?.textContent ?? "";
+          const subs = resp.submissions as Array<Record<string, unknown>>;
+          const allUpdated =
+            subs.length === 10 &&
+            subs.every((s) => s.lyricist === "迟来词作者" && s.composer === "迟来曲作者");
+          const ok =
+            b.items.length === 10 &&
+            b.items.every((i) => i.status === "submitted") &&
+            Boolean(preGateChecks.humanHasNotice) &&
+            Boolean(preGateChecks.confirmBtnReady) &&
+            Boolean(preGateChecks.tableBarUnlocked) &&
+            Boolean(preGateChecks.zeroSubBeforeTable) &&
+            Boolean(preGateChecks.preCardHasSlash) &&
+            allUpdated &&
+            postCardText.includes("迟来词作者") &&
+            postCardText.includes("迟来曲作者") &&
+            !metaText.includes("默认「/」");
+          window.testResult = {
+            ok,
+            scenario,
+            preGateChecks,
+            submissionsCount: subs.length,
+            sampleSub: subs[0],
+            postCardText,
+            metaText,
+          };
+          return;
+        }
         if (scenario === "manual-prompts") {
           const logRec = JSON.parse(sessionStorage.getItem(promptKey) || "{}");
           const normalItem = b.items.find((i) => i.job.musicName === "正常歌曲");
@@ -460,6 +553,25 @@ async function main(): Promise<void> {
   });
 
   if (!isFirstLoad || scenario === "stress-500") return;
+
+  if (scenario === "table-gate-and-late-xlsx") {
+    const sharedShot = await makePngFile("base.png", 800, 800);
+    const songDirs10 = Array.from({ length: 10 }, (_, idx) => {
+      const song = `延迟曲${String(idx + 1).padStart(3, "0")}`;
+      return makeFakeDir(`测试歌手-${song}`, [
+        makeFakeEntry(`${song}.png`, new File([sharedShot], `${song}.png`, { type: "image/png" })),
+        makeFakeEntry(`${song}.wav`, new File(["RIFF-fake-wav-audio-1234"], `${song}.wav`, { type: "audio/wav" })),
+        makeFakeEntry(`${song}.txt`, new File(["纯粹歌词正文\n没有词曲头部\n"], `${song}.txt`, { type: "text/plain" })),
+      ]);
+    });
+    const root10 = makeFakeDir("【快手】延迟表格10首", songDirs10);
+    const matDrop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(matDrop, "dataTransfer", {
+      value: { items: [{ kind: "file", type: "", webkitGetAsEntry: () => root10 }], files: [] },
+    });
+    panel.querySelector(".ks-pub-drop")!.dispatchEvent(matDrop);
+    return;
+  }
 
   if (scenario === "manual-prompts") {
     const longSong = "Very Long English Song Name Exceeding Thirty Characters";

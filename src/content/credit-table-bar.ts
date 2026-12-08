@@ -5,14 +5,14 @@ import { captureDropSource, readTopLevelDropFiles, yieldScanTurn } from "./drop-
 
 export interface CreditTableBar {
   root: HTMLElement;
-  setTable: (table: CreditTableIndex | null) => void;
+  setTable: (table: CreditTableIndex | null, source?: "restore" | "user") => void;
   setDisabled: (disabled: boolean) => void;
   loadSaved: () => Promise<CreditTableIndex | null>;
   importTableFiles: (files: File[]) => Promise<CreditTableIndex>;
 }
 
 export function createCreditTableBar(opts: {
-  onChange: (table: CreditTableIndex | null) => void;
+  onChange: (table: CreditTableIndex | null, source: "restore" | "user") => void;
   onError: (msg: string) => void;
   isBusy: () => boolean;
 }): CreditTableBar {
@@ -24,7 +24,7 @@ export function createCreditTableBar(opts: {
 
   const title = document.createElement("div");
   title.className = "ks-pub-table-title";
-  title.textContent = "① 词曲表格（.xlsx，可选）";
+  title.textContent = "① 词曲表格（.xlsx，支持与物料同时导入）";
 
   const info = document.createElement("div");
   info.className = "ks-pub-table-info";
@@ -56,6 +56,7 @@ export function createCreditTableBar(opts: {
 
   let current: CreditTableIndex | null = null;
   let disabledState = false;
+  let parsing = false;
 
   const paintTable = (table: CreditTableIndex | null) => {
     current = table;
@@ -74,35 +75,43 @@ export function createCreditTableBar(opts: {
     }
   };
 
-  const setTable = (table: CreditTableIndex | null) => {
+  const setTable = (table: CreditTableIndex | null, source: "restore" | "user" = "user") => {
     paintTable(table);
-    opts.onChange(table);
+    opts.onChange(table, source);
   };
 
   const setDisabled = (disabled: boolean) => {
     disabledState = disabled;
-    pickBtn.disabled = disabled;
-    clearBtn.disabled = disabled || !current;
-    fileInput.disabled = disabled;
+    pickBtn.disabled = disabled || parsing;
+    clearBtn.disabled = disabled || parsing || !current;
+    fileInput.disabled = disabled || parsing;
     root.classList.toggle("is-disabled", disabled);
   };
 
   const importTableFiles = async (files: File[]): Promise<CreditTableIndex> => {
+    if (parsing) throw new Error("正在解析词曲表格，请稍候…");
+    parsing = true;
+    setDisabled(disabledState);
     info.textContent = "正在解析词曲表格…";
-    await yieldScanTurn();
-    const parsed = await parseCreditTableFiles(files);
-    await saveCreditTable(parsed);
-    setTable(parsed);
-    return parsed;
+    try {
+      await yieldScanTurn();
+      const parsed = await parseCreditTableFiles(files);
+      await saveCreditTable(parsed);
+      setTable(parsed, "user");
+      return parsed;
+    } finally {
+      parsing = false;
+      setDisabled(disabledState);
+    }
   };
 
   const loadSaved = async (): Promise<CreditTableIndex | null> => {
     try {
       const saved = await loadCreditTable();
-      setTable(saved);
+      setTable(saved, "restore");
       return saved;
     } catch {
-      setTable(null);
+      setTable(null, "restore");
       return null;
     }
   };
@@ -116,7 +125,7 @@ export function createCreditTableBar(opts: {
     root.addEventListener(name, (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (disabledState || opts.isBusy()) return;
+      if (disabledState || opts.isBusy() || parsing) return;
       const dt = (e as DragEvent).dataTransfer;
       if (dt) dt.dropEffect = "copy";
       root.classList.add("is-dragover");
@@ -134,7 +143,11 @@ export function createCreditTableBar(opts: {
     e.stopPropagation();
     root.classList.remove("is-dragover");
     if (disabledState || opts.isBusy()) {
-      opts.onError("上传或扫描进行中，请稍后再导入表格。");
+      opts.onError("当前正在向平台上传/提交中，请先点击「暂停」后再导入或替换表格。");
+      return;
+    }
+    if (parsing) {
+      opts.onError("正在解析词曲表格，请稍候…");
       return;
     }
     const data = (e as DragEvent).dataTransfer;
@@ -160,7 +173,7 @@ export function createCreditTableBar(opts: {
   });
 
   pickBtn.onclick = () => {
-    if (opts.isBusy()) return;
+    if (disabledState || opts.isBusy() || parsing) return;
     fileInput.click();
   };
 
@@ -168,13 +181,17 @@ export function createCreditTableBar(opts: {
     const files = [...(fileInput.files ?? [])];
     fileInput.value = "";
     if (!files.length) return;
+    if (disabledState || opts.isBusy()) {
+      opts.onError("当前正在向平台上传/提交中，请先点击「暂停」后再导入或替换表格。");
+      return;
+    }
     void importTableFiles(files).catch(handleDropError);
   });
 
   clearBtn.onclick = () => {
-    if (opts.isBusy()) return;
+    if (disabledState || opts.isBusy() || parsing) return;
     void clearCreditTable()
-      .then(() => setTable(null))
+      .then(() => setTable(null, "user"))
       .catch((error) => opts.onError(error instanceof Error ? error.message : String(error)));
   };
 

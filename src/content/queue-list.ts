@@ -70,12 +70,13 @@ function populateDetailRows(card: HTMLDetailsElement, item: PublishQueueItem): v
 }
 
 export interface QueueListRenderer {
-  sync: (items: PublishQueueItem[], currentIndex?: number) => void;
+  sync: (items: PublishQueueItem[], currentIndex?: number, revision?: number) => void;
 }
 
 /** 窗口化增量同步队列卡片 DOM，数千首导入或高频推进时恒定 O(50) 更新。 */
 export function createQueueListRenderer(container: HTMLElement): QueueListRenderer {
   let renderedStart = 0;
+  let renderedRevision = 0;
   let renderedIds: string[] = [];
   let expandedId = "";
   let manualPage: number | null = null;
@@ -94,13 +95,14 @@ export function createQueueListRenderer(container: HTMLElement): QueueListRender
   pager.append(pageInfo, pagerBtns);
   const listWrap = el("div", "ks-pub-queue-items");
 
-  const renderWindow = (items: PublishQueueItem[], currentIndex: number) => {
+  const renderWindow = (items: PublishQueueItem[], currentIndex: number, revision = 0) => {
     latestItems = items;
     latestIndex = currentIndex;
 
     if (!items.length) {
       manualPage = null;
       renderedStart = 0;
+      renderedRevision = revision;
       renderedIds = [];
       cardMap.clear();
       listWrap.textContent = "";
@@ -127,6 +129,7 @@ export function createQueueListRenderer(container: HTMLElement): QueueListRender
 
     const sliceCount = win.end - win.start;
     const canAppendWithinWindow =
+      revision === renderedRevision &&
       win.start === renderedStart &&
       sliceCount >= renderedIds.length &&
       renderedIds.every((id, offset) => items[win.start + offset]?.id === id);
@@ -136,6 +139,7 @@ export function createQueueListRenderer(container: HTMLElement): QueueListRender
       cardMap.clear();
       renderedIds = [];
       renderedStart = win.start;
+      renderedRevision = revision;
     }
 
     if (sliceCount > renderedIds.length) {
@@ -186,24 +190,24 @@ export function createQueueListRenderer(container: HTMLElement): QueueListRender
 
   locateBtn.onclick = () => {
     manualPage = null;
-    renderWindow(latestItems, latestIndex);
+    renderWindow(latestItems, latestIndex, renderedRevision);
   };
   prevBtn.onclick = () => {
     const win = computeQueuePageWindow(latestItems.length, latestIndex, manualPage, QUEUE_PAGE_SIZE);
     if (win.page <= 0) return;
     manualPage = win.page - 1;
-    renderWindow(latestItems, latestIndex);
+    renderWindow(latestItems, latestIndex, renderedRevision);
   };
   nextBtn.onclick = () => {
     const win = computeQueuePageWindow(latestItems.length, latestIndex, manualPage, QUEUE_PAGE_SIZE);
     if (win.page >= win.totalPages - 1) return;
     manualPage = win.page + 1;
-    renderWindow(latestItems, latestIndex);
+    renderWindow(latestItems, latestIndex, renderedRevision);
   };
 
   return {
-    sync(items: PublishQueueItem[], currentIndex = 0) {
-      renderWindow(items, currentIndex);
+    sync(items: PublishQueueItem[], currentIndex = 0, revision = 0) {
+      renderWindow(items, currentIndex, revision);
     },
   };
 }

@@ -327,6 +327,44 @@ export function partitionBatchProjects(files: File[]): File[][] {
     .map(entry => entry.groupFiles);
 }
 
+/** 按「表格 > 歌词 > 默认/」重算单首作品词曲署名，供首次入队与补导/替换表格复用。 */
+export function applyCreditTableToJob(
+  job: CompositionJob,
+  creditTable: CreditTableIndex | null | undefined,
+): boolean {
+  const hit = lookupCreditTable(creditTable, job.musicName, job.actor);
+  const txtLyric =
+    job.txtLyricist !== undefined
+      ? cleanCreditValue(job.txtLyricist)
+      : job.creditSource === "歌词"
+        ? cleanCreditValue(job.lyricist)
+        : "";
+  const txtComp =
+    job.txtComposer !== undefined
+      ? cleanCreditValue(job.txtComposer)
+      : job.creditSource === "歌词"
+        ? cleanCreditValue(job.composer)
+        : "";
+  const pick = (fromTable: string | undefined, fromTxt: string) => {
+    if (fromTable) return { value: fromTable, src: "表格" };
+    if (fromTxt) return { value: fromTxt, src: "歌词" };
+    return { value: "/", src: "默认/" };
+  };
+  const lyricistRes = job.uploadType === "曲作品" ? null : pick(hit?.lyricist, txtLyric);
+  const composerRes = job.uploadType === "词作品" ? null : pick(hit?.composer, txtComp);
+  const nextLyricist = lyricistRes?.value ?? "";
+  const nextComposer = composerRes?.value ?? "";
+  const nextSource = [...new Set([lyricistRes?.src, composerRes?.src].filter(Boolean))].join("+");
+  const changed =
+    job.lyricist !== nextLyricist ||
+    job.composer !== nextComposer ||
+    (job.creditSource ?? "") !== nextSource;
+  job.lyricist = nextLyricist;
+  job.composer = nextComposer;
+  job.creditSource = nextSource;
+  return changed;
+}
+
 /** 解析一组文件为快手词曲上传队列，仅保留需要的音频、截图和歌词文件。 */
 export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
   const { files, textByRelPath, uploadType = "词曲作品", creditTable } = input;
@@ -379,16 +417,8 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
       const lyric = pickLyricFile(lyrics, songName, singleAudio, aliases);
       const lyricText = lyric ? (textByRelPath[relPath(lyric)] ?? "") : "";
       const credits = parseCredits(lyricText);
-      const tableHit = lookupCreditTable(creditTable, songName, actor);
-      const pickCredit = (fromTable: string | undefined, fromTxt: string | null) => {
-        if (fromTable) return { value: fromTable, src: "表格" };
-        const cleanedTxt = cleanCreditValue(fromTxt);
-        if (cleanedTxt) return { value: cleanedTxt, src: "歌词" };
-        return { value: "/", src: "默认/" };
-      };
-      const lyricistRes = uploadType === "曲作品" ? null : pickCredit(tableHit?.lyricist, credits.lyricist);
-      const composerRes = uploadType === "词作品" ? null : pickCredit(tableHit?.composer, credits.composer);
-      const creditSource = [...new Set([lyricistRes?.src, composerRes?.src].filter(Boolean))].join("+");
+      const txtLyricist = cleanCreditValue(credits.lyricist) || undefined;
+      const txtComposer = cleanCreditValue(credits.composer) || undefined;
 
       const itemFiles: File[] = [audio];
       const audioFileIndex = 0;
@@ -407,9 +437,9 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
         uploadType,
         musicName: songName,
         actor,
-        lyricist: lyricistRes?.value ?? "",
-        composer: composerRes?.value ?? "",
-        creditSource,
+        lyricist: "",
+        composer: "",
+        creditSource: "",
         audiovisualOwner: "",
         screenshotFile: screenshot ? normalizeUnicode(screenshot.name) : "",
         screenshotFileIndex,
@@ -418,7 +448,10 @@ export function parseBatchJobs(input: ParseBatchInput): PublishQueueItem[] {
         lyricFile: lyric ? normalizeUnicode(lyric.name) : "",
         lyricFileIndex,
         lyricCharCount: lyricText.trim().length,
+        ...(txtLyricist ? { txtLyricist } : {}),
+        ...(txtComposer ? { txtComposer } : {}),
       };
+      applyCreditTableToJob(job, creditTable);
 
       items.push({
         id: JSON.stringify([dirPath, normalizeUnicode(audio.name)]),

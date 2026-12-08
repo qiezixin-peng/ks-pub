@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import {
+  applyCreditTableToJob,
   applyRelativePaths,
   decodeTextBytes,
   extractSingerFromDir,
@@ -16,6 +17,7 @@ import {
   resolveSongAndActor,
   stemName,
 } from "../src/lib/parseJob.ts";
+import { normalizeMatchKey, type CreditTableIndex } from "../src/lib/credit-table.ts";
 import { findManualInterventionIssues, validateBatch } from "../src/lib/batch.ts";
 
 function f(name: string, content = "x"): File {
@@ -356,4 +358,51 @@ test("resolveSongAndActor 与 parseBatchJobs 剥离音频歌手前缀并保留�
   assert.equal(slow.musicName, "夜-未央（0.8x）");
   assert.equal(slow.actor, "姜南溪");
   assert.equal(slow.lyricFile, "姜南溪-夜-未央（0.8x）.txt");
+});
+
+test("applyCreditTableToJob 支持补导/替换/清空表格无损重算并遵循上传类型", () => {
+  const relTxt = "目录/歌手X-晚风/晚风.txt";
+  const items = parseBatchJobs({
+    files: [
+      fp("目录/歌手X-晚风/晚风.wav", "wav"),
+      fp("目录/歌手X-晚风/晚风.png", "png"),
+      fp(relTxt, "词：原词人\n歌词正文"),
+    ],
+    textByRelPath: { [relTxt]: "词：原词人\n歌词正文" },
+    uploadType: "词曲作品",
+  });
+  const job = items[0]!.job;
+  assert.equal(job.lyricist, "原词人");
+  assert.equal(job.composer, "/");
+  assert.equal(job.creditSource, "歌词+默认/");
+
+  const table: CreditTableIndex = {
+    fileNames: ["test.xlsx"],
+    rowCount: 1,
+    updatedAt: 1,
+    byArtistFullTitle: {
+      [`${normalizeMatchKey("歌手X")}||${normalizeMatchKey("晚风")}`]: { lyricist: "表词人", composer: "表曲人" },
+    },
+    byArtistBaseTitle: {},
+    byFullTitle: {},
+    byBaseTitle: {},
+  };
+
+  assert.equal(applyCreditTableToJob(job, table), true);
+  assert.equal(job.lyricist, "表词人");
+  assert.equal(job.composer, "表曲人");
+  assert.equal(job.creditSource, "表格");
+  assert.equal(applyCreditTableToJob(job, table), false);
+
+  // 清空表格后无损恢复为歌词 txt + 默认 /
+  assert.equal(applyCreditTableToJob(job, null), true);
+  assert.equal(job.lyricist, "原词人");
+  assert.equal(job.composer, "/");
+  assert.equal(job.creditSource, "歌词+默认/");
+
+  // 仅曲作品不应填充词作者
+  job.uploadType = "曲作品";
+  applyCreditTableToJob(job, table);
+  assert.equal(job.lyricist, "");
+  assert.equal(job.composer, "表曲人");
 });

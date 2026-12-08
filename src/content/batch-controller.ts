@@ -1,9 +1,11 @@
 import {
-  CURRENT_BATCH_FORMAT_VERSION, batchCompletionMessage, findManualInterventionIssues,
-  prepareCurrentRetry, prepareCurrentSkip, rehydrateItemsIntoBatch, releaseWaitingBatch,
-  requireCurrentFormat, runBatch, validateBatch,
+  CURRENT_BATCH_FORMAT_VERSION, applyCreditTableToBatch, batchCompletionMessage,
+  findManualInterventionIssues, prepareCurrentRetry, prepareCurrentSkip,
+  rehydrateItemsIntoBatch, releaseWaitingBatch, requireCurrentFormat, runBatch, validateBatch,
+  type Batch,
 } from "../lib/batch";
-import type { Batch } from "../lib/batch";
+import type { CreditTableIndex } from "../lib/credit-table";
+import { applyCreditTableToJob } from "../lib/parseJob";
 import type { LogLine, PublishQueueItem } from "../lib/types";
 import { isExtensionContextInvalidated } from "./memory";
 import { appendBatchFiles, clearBatch, ensureItemFiles, itemNeedsLocalFiles, loadBatch, saveBatch, setStorageWarningHandler } from "./batch-store";
@@ -37,13 +39,13 @@ let aborter: AbortController | null = null;
 let initialized: Promise<void> | undefined;
 let persistence: Promise<void> = Promise.resolve();
 let executeRequested = false;
+let latestCreditTable: CreditTableIndex | null = null;
 
 setStorageWarningHandler((detail) => recordDiag("warn", "controller", "IDB_QUOTA_DEGRADED", detail));
 
 function syncKnownItemIds(batch: Batch | null): void {
   knownItemIds.clear();
-  if (!batch) return;
-  for (const item of batch.items) knownItemIds.add(item.id);
+  for (const item of batch?.items ?? []) knownItemIds.add(item.id);
 }
 
 function persist<T>(operation: () => Promise<T>): Promise<T> {
@@ -53,10 +55,7 @@ function persist<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 async function withPublisherLock(fn: (acquired: boolean) => Promise<void>): Promise<void> {
-  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
-    await fn(true);
-    return;
-  }
+  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") { await fn(true); return; }
   try {
     await navigator.locks.request("ks-pub-publisher", { ifAvailable: true }, (lock) => fn(Boolean(lock)));
   } catch (error) {
@@ -70,22 +69,14 @@ let lastDiagStep = "";
 function changed(): void {
   const b = currentBatch;
   setDiagRuntimeState({
-    phase: b?.phase ?? "idle",
-    paused: Boolean(b?.paused),
-    busy,
-    index: b?.index ?? 0,
-    total: b?.items.length ?? 0,
-    currentSong: b?.items[b.index]?.job.musicName ?? "",
-    lastStep: lastDiagStep,
-    message: notice || b?.message || "",
-    errorCode: b?.paused || notice ? undefined : "",
+    phase: b?.phase ?? "idle", paused: Boolean(b?.paused), busy,
+    index: b?.index ?? 0, total: b?.items.length ?? 0, currentSong: b?.items[b.index]?.job.musicName ?? "",
+    lastStep: lastDiagStep, message: notice || b?.message || "", errorCode: b?.paused || notice ? undefined : "",
   });
   updates.dispatchEvent(new Event("change"));
 }
 
-export function subscribe(listener: () => void): void {
-  updates.addEventListener("change", listener);
-}
+export function subscribe(listener: () => void): void { updates.addEventListener("change", listener); }
 
 const STAGE_NAMES: Record<string, string> = {
   fields: "填写文本信息", screenshot: "上传播放器截图", audio: "上传音频", lyric: "上传歌词", review: "终检完成",
@@ -174,9 +165,7 @@ async function execute(): Promise<void> {
   let resumeInPlace = false;
   aborter = new AbortController();
   let lastProgressAt = Date.now();
-  const markProgress = () => {
-    lastProgressAt = Date.now();
-  };
+  const markProgress = () => { lastProgressAt = Date.now(); };
   const watchdog = window.setInterval(() => {
     if (!aborter || aborter.signal.aborted || humanAction) return;
     if (Date.now() - lastProgressAt > 120_000) {
@@ -193,56 +182,36 @@ async function execute(): Promise<void> {
       requireCurrentFormat(batch);
       currentBatch = batch;
       const signal = aborter!.signal;
-      await runBatch(
-        batch,
-        {
-          save: async (next) => {
-            markProgress();
-            await save(next);
-            markProgress();
-          },
-          navigate: () => navigateToUploadPage(signal),
-          freshPage: () => waitForFreshUploadPage(signal),
-          fill: async (item) => {
-            logs.length = 0;
-            markProgress();
-            await ensureItemFiles(batch, batch.index);
-            const lyricFile = item.job.lyricFileIndex >= 0 ? item.files[item.job.lyricFileIndex] : undefined;
-            const manualIssues = findManualInterventionIssues(item.job, lyricFile);
-            let result;
-            try {
-              result = await runPublish(item.job, {
-                files: item.files,
-                signal,
-                manualIssues,
-                log: (line) => { markProgress(); log(line); },
-                onStep: (step) => {
-                  markProgress();
-                  batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${STAGE_NAMES[step] ?? step}`;
-                  changed();
-                },
-                onProgress: (detail) => {
-                  markProgress();
-                  batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${detail}`;
-                  changed();
-                },
-              });
-            } catch (error) {
-              log({ step: "exception", ok: false, msg: error instanceof Error ? error.message : String(error), ts: Date.now() });
-              throw error;
-            }
-            if (!result.ok) throw new Error(logs.at(-1)?.msg || `填写失败：${result.step}`);
-            return result.needsManual ? { needsManual: result.needsManual } : undefined;
-          },
-          submit: (opts) => submitAndWait({ ...opts, signal, onHumanAction: (m) => { markProgress(); setHumanAction(m); } }),
+      await runBatch(batch, {
+        save: async (next) => { markProgress(); await save(next); markProgress(); },
+        navigate: () => navigateToUploadPage(signal),
+        freshPage: () => waitForFreshUploadPage(signal),
+        fill: async (item) => {
+          logs.length = 0; markProgress();
+          await ensureItemFiles(batch, batch.index);
+          const lyricFile = item.job.lyricFileIndex >= 0 ? item.files[item.job.lyricFileIndex] : undefined;
+          const manualIssues = findManualInterventionIssues(item.job, lyricFile);
+          let result;
+          try {
+            result = await runPublish(item.job, {
+              files: item.files, signal, manualIssues,
+              log: (line) => { markProgress(); log(line); },
+              onStep: (step) => { markProgress(); batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${STAGE_NAMES[step] ?? step}`; changed(); },
+              onProgress: (detail) => { markProgress(); batch.message = `${batch.index + 1}/${batch.items.length} · ${item.job.musicName} · ${detail}`; changed(); },
+            });
+          } catch (error) {
+            log({ step: "exception", ok: false, msg: error instanceof Error ? error.message : String(error), ts: Date.now() });
+            throw error;
+          }
+          if (!result.ok) throw new Error(logs.at(-1)?.msg || `填写失败：${result.step}`);
+          return result.needsManual ? { needsManual: result.needsManual } : undefined;
         },
-        signal,
-      );
+        submit: (opts) => submitAndWait({ ...opts, signal, onHumanAction: (m) => { markProgress(); setHumanAction(m); } }),
+      }, signal);
       resumeInPlace = batch.phase === "navigating" && !batch.paused && !signal.aborted && isOnUploadPage();
     });
   } catch (error) {
-    notice = (error as Error).message;
-    recordError("controller", error);
+    notice = (error as Error).message; recordError("controller", error);
   } finally {
     window.clearInterval(watchdog);
     humanAction = ""; busy = false; aborter = null; changed();
@@ -252,10 +221,7 @@ async function execute(): Promise<void> {
   }
 }
 
-function requestExecute(): void {
-  if (busy) executeRequested = true;
-  else void execute();
-}
+function requestExecute(): void { if (busy) executeRequested = true; else void execute(); }
 
 async function prepareUploadRouteForNewQueue(): Promise<void> {
   if (isOnUploadPage() && document.querySelector(SEL_FORM)) return;
@@ -273,15 +239,14 @@ export async function startBatch(
   autoSubmit: boolean,
   finishToList: boolean,
   scanComplete = true,
+  awaitingTableConfirm = false,
 ): Promise<void> {
   await initializeBatch();
   validateBatch(items);
 
   if (currentBatch && currentBatch.phase !== "done") {
     requireCurrentFormat(currentBatch);
-    if (currentBatch.paused) {
-      throw new Error("当前队列已暂停，请先继续或处理当前首，再追加下一批文件");
-    }
+    if (currentBatch.paused) throw new Error("当前队列已暂停，请先继续或处理当前首，再追加下一批文件");
     currentBatch.scanComplete = false;
     currentBatch.message = `正在追加下一批；当前共 ${currentBatch.items.length} 首待处理…`;
     await save(currentBatch);
@@ -296,55 +261,62 @@ export async function startBatch(
 
   await prepareUploadRouteForNewQueue();
 
+  if (latestCreditTable) {
+    for (const item of items) applyCreditTableToJob(item.job, latestCreditTable);
+  }
+  const waitTable = Boolean(awaitingTableConfirm && !latestCreditTable);
   const startBlank = isOnUploadPage() && isBlankUploadForm();
   const batch: Batch = {
     formatVersion: CURRENT_BATCH_FORMAT_VERSION,
     items,
     index: 0,
     phase: startBlank ? "navigating" : "ready",
-    paused: false,
+    paused: waitTable,
+    awaitingTableConfirm: waitTable,
     autoSubmit,
     finishToList,
     scanComplete,
-    message: `已识别 ${items.length} 首作品，保存首首并立即开始…`,
+    message: waitTable
+      ? "尚未导入词曲表格（.xlsx），已暂停待命：请先在上方「① 词曲表格」导入 .xlsx（支持边扫描边导入），或点「确认无表格，直接开传」"
+      : `已识别 ${items.length} 首作品，保存首首并立即开始…`,
   };
-  busy = true;
-  notice = "";
-  changed();
+  busy = true; notice = ""; changed();
+  let created = false;
   try {
     await withPublisherLock(async (acquired) => {
       if (!acquired) throw new Error("另一个标签页正在运行上传任务，请先在那里暂停");
       const saved = await loadBatch();
       if (saved && saved.phase !== "done") throw new Error("本标签页已有未完成队列，请刷新页面读取最新进度后处理");
       await persist(() => saveBatch(batch, true));
-      currentBatch = batch;
-      syncKnownItemIds(batch);
+      currentBatch = batch; syncKnownItemIds(batch); created = true;
     });
   } finally { busy = false; changed(); }
-  void execute();
+  if (!created) return;
+  if (currentBatch?.awaitingTableConfirm && latestCreditTable) {
+    void syncCreditTable(latestCreditTable, true);
+  } else if (!currentBatch?.paused) {
+    void execute();
+  }
 }
 
 export async function appendBatchItems(items: PublishQueueItem[]): Promise<void> {
   if (!items.length) return;
   validateBatch(items);
   const batch = currentBatch;
-  if (!batch || batch.phase === "done" || batch.scanComplete !== false) {
-    throw new Error("当前没有可追加的扫描队列");
-  }
+  if (!batch || batch.phase === "done" || batch.scanComplete !== false) throw new Error("当前没有可追加的扫描队列");
   requireCurrentFormat(batch);
   const additions: PublishQueueItem[] = [];
   for (const item of items) {
     if (knownItemIds.has(item.id)) continue;
     knownItemIds.add(item.id);
+    if (latestCreditTable) applyCreditTableToJob(item.job, latestCreditTable);
     additions.push(item);
   }
   if (!additions.length) return;
   const startIndex = batch.items.length;
   batch.items.push(...additions);
   const resume = releaseWaitingBatch(batch);
-  if (!resume && !batch.paused) {
-    batch.message = `已识别 ${batch.items.length} 首作品，继续扫描并上传…`;
-  }
+  if (!resume && !batch.paused) batch.message = `已识别 ${batch.items.length} 首作品，继续扫描并上传…`;
   await persist(() => appendBatchFiles(batch, startIndex));
   changed();
   if (resume) requestExecute();
@@ -383,6 +355,9 @@ export async function pauseBatch(): Promise<void> {
 export async function resumeBatch(): Promise<void> {
   if (busy || !currentBatch) return;
   requireCurrentFormat(currentBatch);
+  if (currentBatch.awaitingTableConfirm) {
+    throw new Error("请先导入词曲表格（.xlsx），或点击「确认无表格，直接开传」");
+  }
   if (["filling", "submitting"].includes(currentBatch.phase)) {
     throw new Error("中断的上传或提交需要先核对结果，请使用下方恢复操作");
   }
@@ -392,22 +367,48 @@ export async function resumeBatch(): Promise<void> {
   void execute();
 }
 
-export async function retryCurrent(): Promise<void> {
+export async function confirmWithoutTable(): Promise<void> {
   if (busy || !currentBatch) return;
   requireCurrentFormat(currentBatch);
-  prepareCurrentRetry(currentBatch);
+  currentBatch.awaitingTableConfirm = false;
+  currentBatch.message = "已确认无表格，按歌词/默认「/」开始上传…";
+  await resumeBatch();
+}
+
+export async function syncCreditTable(
+  table: CreditTableIndex | null,
+  applyToCurrent: boolean,
+): Promise<{ updated: number; autoStarted: boolean }> {
+  latestCreditTable = table;
+  if (!applyToCurrent || !currentBatch || currentBatch.phase === "done" || busy) {
+    return { updated: 0, autoStarted: false };
+  }
+  requireCurrentFormat(currentBatch);
+  const updated = applyCreditTableToBatch(currentBatch, table);
+  const autoStarted = Boolean(table && currentBatch.awaitingTableConfirm);
+  if (autoStarted) {
+    currentBatch.awaitingTableConfirm = false;
+    currentBatch.paused = false;
+    currentBatch.message = `已载入词曲表格（${table!.rowCount} 条），更新 ${updated} 首词曲，立即开始上传…`;
+  }
+  if (updated > 0 || autoStarted) {
+    await save(currentBatch);
+    if (autoStarted) requestExecute();
+  }
+  return { updated, autoStarted };
+}
+
+export async function retryCurrent(): Promise<void> {
+  if (busy || !currentBatch) return;
+  requireCurrentFormat(currentBatch); prepareCurrentRetry(currentBatch);
   await resumeBatch();
 }
 
 export async function skipCurrent(): Promise<void> {
   if (busy || !currentBatch) return;
-  requireCurrentFormat(currentBatch);
-  prepareCurrentSkip(currentBatch);
-  notice = "";
-  await save(currentBatch);
-  if (!currentBatch.paused && currentBatch.phase === "ready") {
-    void execute();
-  }
+  requireCurrentFormat(currentBatch); prepareCurrentSkip(currentBatch);
+  notice = ""; await save(currentBatch);
+  if (!currentBatch.paused && currentBatch.phase === "ready") void execute();
 }
 
 export async function confirmSubmitted(): Promise<void> {
@@ -417,14 +418,10 @@ export async function confirmSubmitted(): Promise<void> {
   if (busy) {
     aborter?.abort(new Error("用户已核实提交成功"));
     const deadline = Date.now() + 15_000;
-    while (busy && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    while (busy && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     if (busy) throw new Error("停止当前任务超时，队列与页面均已保留；请刷新后再核实");
   }
-  if (currentBatch !== batch || batch.index !== index || !["review", "submitting"].includes(batch.phase)) {
-    return;
-  }
+  if (currentBatch !== batch || batch.index !== index || !["review", "submitting"].includes(batch.phase)) return;
   requireCurrentFormat(currentBatch);
   currentBatch.items[currentBatch.index]!.status = "submitted";
   currentBatch.index++;
@@ -443,11 +440,7 @@ export async function discardBatch(): Promise<void> {
   await withPublisherLock(async (acquired) => {
     if (!acquired) throw new Error("另一个标签页正在上传，不能清除它使用的队列");
     await persist(() => clearBatch());
-    currentBatch = null;
-    knownItemIds.clear();
-    logs.length = 0;
-    notice = "";
-    lastDiagStep = "";
+    currentBatch = null; knownItemIds.clear(); logs.length = 0; notice = ""; lastDiagStep = "";
     recordDiag("info", "controller", "BATCH_CLEARED", "本地队列已清除");
     changed();
   });
@@ -464,12 +457,12 @@ export async function rehydrateBatchItems(
   const batch = currentBatch;
   if (!batch || batch.phase === "done") throw new Error("当前没有可续传的队列");
   requireCurrentFormat(batch);
+  if (latestCreditTable) for (const item of items) applyCreditTableToJob(item.job, latestCreditTable);
   const res = rehydrateItemsIntoBatch(batch, items);
   for (const item of items) knownItemIds.add(item.id);
   let resumed = false;
-  if (!itemNeedsLocalFiles(batch, batch.index) && batch.paused && batch.phase === "ready") {
-    batch.paused = false;
-    notice = "";
+  if (!itemNeedsLocalFiles(batch, batch.index) && batch.paused && !batch.awaitingTableConfirm && batch.phase === "ready") {
+    batch.paused = false; notice = "";
     batch.message = `已恢复第 ${batch.index + 1}/${batch.items.length} 首素材，继续上传…`;
     resumed = true;
   }

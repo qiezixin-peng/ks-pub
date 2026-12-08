@@ -38,6 +38,7 @@ export interface MaterialImportDeps {
     autoSubmit: boolean,
     finishToList: boolean,
     scanComplete: boolean,
+    awaitingTableConfirm?: boolean,
   ) => Promise<void>;
   appendBatchItems: (items: PublishQueueItem[]) => Promise<void>;
   finishBatchScan: () => Promise<void>;
@@ -164,7 +165,7 @@ export async function runMaterialImport(
     if (!items.length) return;
 
     if (mode === "normal" && !started) {
-      await deps.startBatch(items, deps.getAutoSubmit(), deps.getFinishToList(), false);
+      await deps.startBatch(items, deps.getAutoSubmit(), deps.getFinishToList(), false, !deps.getCreditTable());
       started = true;
       recognized += items.length;
       return;

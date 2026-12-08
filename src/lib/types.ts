@@ -47,6 +47,10 @@ export interface CompositionJob {
   lyricFileIndex: number;
   /** 歌词文本字符数（用于队列预览）。 */
   lyricCharCount: number;
+  /** 从歌词文本解析出的原始词作者（供补导/替换表格时无损回退）。 */
+  txtLyricist?: string;
+  /** 从歌词文本解析出的原始曲作者（供补导/替换表格时无损回退）。 */
+  txtComposer?: string;
   /** 词曲作者来源摘要（表格 / 歌词 / 默认/）。 */
   creditSource?: string;
 }
