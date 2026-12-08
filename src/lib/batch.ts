@@ -198,7 +198,7 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
       item.status = "review";
       if (fillRes && fillRes.needsManual) {
         batch.paused = true;
-        batch.message = `需人工处理（${fillRes.needsManual}）：请在左侧网页补全后手动提交，再点「已在平台核实提交成功，继续」或「跳过当前首」`;
+        batch.message = `需人工处理「${item.job.musicName}」（${fillRes.needsManual}）：请在左侧网页修改补全后手动提交，再点「已在平台核实提交成功，继续」或「跳过当前首」`;
         await save();
         return;
       }
@@ -226,19 +226,19 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
       });
       item.status = "submitted";
       batch.index++;
-      batch.phase = batch.scanComplete === false
-        ? "waiting"
-        : batch.index === batch.items.length ? "done" : "ready";
+      const atEnd = batch.index === batch.items.length;
+      const pausedNow = signal.aborted || batch.paused;
+      batch.phase = atEnd
+        ? (batch.scanComplete === false ? "waiting" : "done")
+        : (pausedNow ? "ready" : "navigating");
+      if (signal.aborted) batch.paused = true;
       batch.message = batch.phase === "done"
         ? batchCompletionMessage(batch)
         : batch.phase === "waiting"
           ? "已完成当前已识别作品，等待后续项目扫描…"
           : `已提交 ${batch.index}/${batch.items.length} 首`;
-      if (signal.aborted) batch.paused = true;
       await save();
-      if (batch.phase === "ready" && !batch.paused) {
-        batch.phase = "navigating";
-        await save();
+      if (batch.phase === "navigating" && !pausedNow) {
         check();
         await driver.navigate();
       }
@@ -248,9 +248,10 @@ export async function runBatch(batch: Batch, driver: BatchDriver, signal: AbortS
       ["filling", "review", "submitting"].includes(batch.phase) && !signal.aborted) {
       batch.items[batch.index]!.status = "skipped";
       batch.index++;
-      batch.phase = batch.scanComplete === false
-        ? "waiting"
-        : batch.index === batch.items.length ? "done" : "navigating";
+      const atEnd = batch.index === batch.items.length;
+      batch.phase = atEnd
+        ? (batch.scanComplete === false ? "waiting" : "done")
+        : "navigating";
       batch.message = batch.phase === "done"
         ? batchCompletionMessage(batch)
         : batch.phase === "waiting"
@@ -283,7 +284,9 @@ export function findManualInterventionIssues(job: CompositionJob, _lyricFile?: F
   const checkText = (label: string, val: string) => {
     const t = val.trim();
     if (!t) issues.push(`缺少${label}`);
-    else if (t.length > MAX_FIELD_LEN) issues.push(`${label}超过${MAX_FIELD_LEN}字`);
+    else if (t.length > MAX_FIELD_LEN) {
+      issues.push(`${label}超过${MAX_FIELD_LEN}字（当前${t.length}字，需精简${t.length - MAX_FIELD_LEN}字）`);
+    }
   };
 
   checkText("歌曲名称", job.musicName);

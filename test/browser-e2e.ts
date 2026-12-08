@@ -207,15 +207,91 @@ async function main(): Promise<void> {
   let lastManualIndex = -1;
   let maxWindowFiles = 0;
   let sampledAtIdx = -1;
+  const promptKey = `ks-e2e-prompts:${scenario}`;
+  if (isFirstLoad) sessionStorage.removeItem(promptKey);
+  let handlingPrompt = false;
+  const clickPromptBtn = (label: string, onReady: () => void, tries = 0): void => {
+    const btn = [...panel.querySelectorAll<HTMLButtonElement>("button")].find((el) => el.textContent?.includes(label));
+    if (btn && !btn.disabled) {
+      onReady();
+      handlingPrompt = false;
+      btn.click();
+      return;
+    }
+    if (tries < 60) {
+      setTimeout(() => clickPromptBtn(label, onReady, tries + 1), 25);
+      return;
+    }
+    handlingPrompt = false;
+  };
   subscribe(() => {
     if (finished) return;
     const b = currentBatch;
     if (!b) return;
-    if (scenario === "dual-zone-and-window" && b.phase === "filling" && b.index !== sampledAtIdx) {
+    if ((scenario === "dual-zone-and-window" || scenario === "stress-500") && b.phase === "filling" && b.index !== sampledAtIdx) {
       sampledAtIdx = b.index;
       void countIdbCachedFiles(batchKey()).then((n) => {
         if (n > maxWindowFiles) maxWindowFiles = n;
       });
+    }
+
+    if (scenario === "stress-500") {
+      if (b.phase === "done") {
+        finished = true;
+        void (async () => {
+          const resp = await fetch("/__e2e/state").then((r) => r.json());
+          const idbFileCount = await countIdbCachedFiles(batchKey());
+          const submitted = b.items.filter((i) => i.status === "submitted").length;
+          const skipped = b.items.filter((i) => i.status === "skipped").length;
+          const domCards = panel.querySelectorAll(".ks-pub-song").length;
+          window.testResult = {
+            ok: b.items.length === 500 && idbFileCount === 0 && maxWindowFiles <= 75 && domCards <= 50 && b.items.every((i) => i.files.length === 0),
+            scenario,
+            itemCount: b.items.length,
+            submitted,
+            skipped,
+            maxWindowFiles,
+            idbFileCount,
+            domCards,
+            submissionsCount: resp.submissions.length,
+          };
+        })();
+      }
+      return;
+    }
+
+    if (scenario === "manual-prompts") {
+      const logRec = JSON.parse(sessionStorage.getItem(promptKey) || "{}");
+      if (b.paused && b.phase === "review" && !logRec.handled0 && !handlingPrompt) {
+        handlingPrompt = true;
+        setTimeout(
+          () =>
+            clickPromptBtn("跳过当前首", () => {
+              logRec.human0 = panel.querySelector(".ks-pub-human")?.textContent ?? "";
+              logRec.meta0 = panel.querySelector(".ks-pub-batch-meta")?.textContent ?? "";
+              logRec.handled0 = true;
+              sessionStorage.setItem(promptKey, JSON.stringify(logRec));
+            }),
+          30,
+        );
+      } else if (
+        b.paused &&
+        (b.phase === "filling" || b.phase === "submitting") &&
+        !logRec.handled1 &&
+        !handlingPrompt
+      ) {
+        handlingPrompt = true;
+        setTimeout(
+          () =>
+            clickPromptBtn("确认未提交，重填当前首", () => {
+              logRec.human1 = panel.querySelector(".ks-pub-human")?.textContent ?? "";
+              logRec.handled1 = true;
+              sessionStorage.setItem(promptKey, JSON.stringify(logRec));
+            }),
+          30,
+        );
+      }
+      if (b.phase !== "done") return;
     }
 
     if (scenario === "audio-fail" || scenario === "non-square-screenshot") {
@@ -361,12 +437,46 @@ async function main(): Promise<void> {
             submissionsCount: resp.submissions.length,
             creditsFromTable,
           };
+          return;
+        }
+        if (scenario === "manual-prompts") {
+          const logRec = JSON.parse(sessionStorage.getItem(promptKey) || "{}");
+          const normalItem = b.items.find((i) => i.job.musicName === "正常歌曲");
+          const longItem = b.items.find((i) => i.job.musicName !== "正常歌曲");
+          const ok =
+            b.items.length === 2 &&
+            normalItem?.status === "submitted" &&
+            longItem?.status === "skipped" &&
+            /超过30字/.test(logRec.human0 || "") &&
+            /需精简/.test(logRec.human0 || "") &&
+            /需人工/.test(logRec.meta0 || "") &&
+            /限流|操作频繁/.test(logRec.human1 || "") &&
+            resp.submissions.length === 1 &&
+            resp.submissions[0]?.musicName === "正常歌曲";
+          window.testResult = { ok, scenario, logRec, submissions: resp.submissions };
         }
       })();
     }
   });
 
-  if (!isFirstLoad) return;
+  if (!isFirstLoad || scenario === "stress-500") return;
+
+  if (scenario === "manual-prompts") {
+    const longSong = "Very Long English Song Name Exceeding Thirty Characters";
+    const sDirs: unknown[] = [];
+    for (const song of [longSong, "正常歌曲"]) {
+      const shot = await makePngFile(`${song}.png`, 800, 800);
+      const wav = new File(["RIFF-fake-wav-audio-123456"], `${song}.wav`, { type: "audio/wav" });
+      const txt = new File([LYRICS], `${song}.txt`, { type: "text/plain" });
+      sDirs.push(makeFakeDir(`姜南溪-${song}`, [makeFakeEntry(shot.name, shot), makeFakeEntry(wav.name, wav), makeFakeEntry(txt.name, txt)]));
+    }
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", {
+      value: { items: [{ kind: "file", type: "", webkitGetAsEntry: () => makeFakeDir("【快手】物料", sDirs) }], files: [] },
+    });
+    panel.querySelector(".ks-pub-drop")!.dispatchEvent(drop);
+    return;
+  }
 
   if (scenario === "dual-zone-and-window") {
     const tableZone = panel.querySelector(".ks-pub-table-bar")!;

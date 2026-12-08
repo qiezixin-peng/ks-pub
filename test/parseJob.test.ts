@@ -154,7 +154,7 @@ test("缺少非封面截图、超过30字、不支持的音频格式会明确报
   assert.doesNotThrow(() => validateBatch(parsedLong));
   assert.deepEqual(
     findManualInterventionIssues(parsedLong[0]!.job, parsedLong[0]!.files[2]),
-    ["歌曲名称超过30字"],
+    ["歌曲名称超过30字（当前31字，需精简1字）"],
   );
 
   const missingCredits = parseBatchJobs({

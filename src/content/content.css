@@ -217,6 +217,8 @@
 .ks-pub-summary-card:empty { display: none; }
 
 .ks-pub-progress-text { color: var(--ks-ink-2); font-size: 12px; font-weight: 500; }
+.ks-pub-batch-meta { color: var(--ks-warn); font-size: 11.5px; line-height: 1.4; }
+.ks-pub-batch-meta[hidden] { display: none; }
 .ks-pub-progress {
   width: 100%;
   height: 6px;
@@ -264,6 +266,7 @@
 }
 .ks-pub-skipped[hidden] { display: none; }
 .ks-pub-skipped > summary { color: #8a5300; font-size: 12px; font-weight: 600; }
+.ks-pub-copy-skipped { padding: 3px 8px; font-size: 11px; margin-bottom: 6px; }
 .ks-pub-skipped-list {
   max-height: 180px;
   overflow-y: auto;

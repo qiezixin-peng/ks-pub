@@ -1,4 +1,4 @@
-import { CURRENT_BATCH_FORMAT_VERSION, canAppendImport, canRehydrateBatch, type Batch } from "../lib/batch";
+import { CURRENT_BATCH_FORMAT_VERSION, canAppendImport, canRehydrateBatch, findManualInterventionIssues, type Batch } from "../lib/batch";
 import { type CreditTableIndex } from "../lib/credit-table";
 import { applyRelativePaths } from "../lib/parseJob";
 import type { UploadType } from "../lib/types";
@@ -120,6 +120,8 @@ export function buildPublishPanel(body: HTMLElement): void {
   const progress = el("progress", "ks-pub-progress");
   progress.setAttribute("aria-label", "本批上传进度");
   const progressText = el("div", "ks-pub-progress-text");
+  const batchMeta = el("div", "ks-pub-batch-meta");
+  batchMeta.hidden = true;
 
   const humanNotice = el("div", "ks-pub-human");
   humanNotice.setAttribute("role", "status");
@@ -128,8 +130,10 @@ export function buildPublishPanel(body: HTMLElement): void {
   const errors = el("div", "ks-pub-logline err");
   const skippedReport = el("details", "ks-pub-section ks-pub-skipped");
   const skippedSummary = el("summary", "", "");
+  const copySkippedBtn = el("button", "ks-pub-next ks-pub-copy-skipped", "复制全部明细");
+  copySkippedBtn.type = "button";
   const skippedList = el("div", "ks-pub-skipped-list");
-  skippedReport.append(skippedSummary, skippedList);
+  skippedReport.append(skippedSummary, copySkippedBtn, skippedList);
   skippedReport.hidden = true;
 
   const controls = el("div", "ks-pub-actions");
@@ -172,6 +176,8 @@ export function buildPublishPanel(body: HTMLElement): void {
   let statKey = "";
   let statSubmitted = 0;
   let statSkipped = 0;
+  let statDefaultCredit = 0;
+  let statManual = 0;
 
   const queueList = createQueueListRenderer(queue);
   const tableBar = createCreditTableBar({
@@ -206,21 +212,27 @@ export function buildPublishPanel(body: HTMLElement): void {
   }
   skippedReport.addEventListener("toggle", syncSkippedDom);
 
-  function readProgressStats(batch: Batch): { submitted: number; skipped: number } {
+  function readProgressStats(batch: Batch): { submitted: number; skipped: number; defaultCredit: number; manual: number } {
     const key = `${batch.items.length}:${batch.index}:${batch.phase}:${batch.items[batch.index]?.status ?? ""}:${batch.items[batch.index - 1]?.status ?? ""}`;
     if (batch !== statBatch || key !== statKey) {
       statBatch = batch;
       statKey = key;
       let submitted = 0;
       let skipped = 0;
+      let defaultCredit = 0;
+      let manual = 0;
       for (const item of batch.items) {
         if (item.status === "submitted") submitted++;
         else if (item.status === "skipped") skipped++;
+        if (item.job.creditSource?.includes("默认/")) defaultCredit++;
+        if (findManualInterventionIssues(item.job).length > 0) manual++;
       }
       statSubmitted = submitted;
       statSkipped = skipped;
+      statDefaultCredit = defaultCredit;
+      statManual = manual;
     }
-    return { submitted: statSubmitted, skipped: statSkipped };
+    return { submitted: statSubmitted, skipped: statSkipped, defaultCredit: statDefaultCredit, manual: statManual };
   }
 
   function render(): void {
@@ -251,22 +263,38 @@ export function buildPublishPanel(body: HTMLElement): void {
         : batch?.message || tableStatusNote || "可将 .xlsx 拖入①表格区，将物料目录拖入②物料区即刻开传";
 
     progress.hidden = progressText.hidden = !batch;
+    batchMeta.hidden = true;
     if (batch) {
       progress.max = Math.max(1, batch.items.length);
       progress.value = batch.index;
       const counts = readProgressStats(batch);
       progressText.textContent = `进度 ${batch.index}/${batch.items.length} · 已提交 ${counts.submitted} · 重复跳过 ${counts.skipped}`;
+      const metaParts: string[] = [];
+      if (counts.defaultCredit > 0) metaParts.push(`含词曲默认「/」${counts.defaultCredit} 首`);
+      if (counts.manual > 0) metaParts.push(`超30字/缺项需人工 ${counts.manual} 首`);
+      if (metaParts.length) {
+        batchMeta.textContent = metaParts.join(" · ");
+        batchMeta.hidden = false;
+      }
     }
 
-    const manualNotice =
-      batch?.paused && batch.phase === "review" && batch.message.startsWith("需人工处理") ? batch.message : "";
-    humanNotice.textContent = humanAction || manualNotice;
-    humanNotice.hidden = !(humanAction || manualNotice);
-    errors.textContent = localError || settingsError || notice;
+    const pausedManual =
+      batch?.paused &&
+      !busy &&
+      (rehydratable ||
+        batch.message.startsWith("需人工处理") ||
+        /重新登录|验证码|安全验证|限流|操作频繁|网络异常/.test(batch.message))
+        ? rehydratable && !batch.message.startsWith("需人工处理")
+          ? `需人工处理：${batch.message}`
+          : batch.message
+        : "";
+    humanNotice.textContent = humanAction || pausedManual;
+    humanNotice.hidden = !(humanAction || pausedManual);
+    errors.textContent = pausedManual ? "" : localError || settingsError || notice;
 
     const interrupted = Boolean(batch?.paused && ["filling", "submitting"].includes(batch.phase));
     pause.textContent = busy ? (batch?.paused ? "正在暂停…" : "暂停") : batch?.paused ? "继续" : "暂停";
-    pause.disabled = !batch || batch.phase === "done" || (Boolean(batch.paused) && (busy || interrupted));
+    pause.disabled = !batch || batch.phase === "done" || (Boolean(batch.paused) && (busy || interrupted || rehydratable));
     pause.hidden = !batch || batch.phase === "done";
     controls.hidden = !batch;
     controls.style.gridTemplateColumns = pause.hidden ? "1fr" : "";
@@ -292,6 +320,7 @@ export function buildPublishPanel(body: HTMLElement): void {
     skippedReport.hidden = !skippedFailures.length;
     if (skippedFailures.length) {
       const okCount = batch?.items.length ?? 0;
+      copySkippedBtn.textContent = `复制全部明细（${skippedFailures.length}条）`;
       skippedSummary.textContent = okCount
         ? `已跳过 ${skippedFailures.length} 个未通过校验的文件夹（其余 ${okCount} 首正常队列中）· 查看明细`
         : `未通过校验的文件夹明细（共 ${skippedFailures.length} 个）`;
@@ -417,16 +446,19 @@ export function buildPublishPanel(body: HTMLElement): void {
     diag: getDiagSnapshot(),
   }, null, 2);
 
+  const copyText = (text: string, onOk: () => void) => {
+    if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(onOk, () => { document.execCommand("copy"); onOk(); });
+    else { document.execCommand("copy"); onOk(); }
+  };
+  copySkippedBtn.onclick = () => copyText(skippedFailures.join("\n"), () => { copySkippedBtn.textContent = "已复制全部明细"; });
+
   const openDiag = (copy: boolean) => {
     const text = buildDiagPayload();
     diagnostic.hidden = false;
     diagnostic.value = text;
     diagnostic.focus();
     diagnostic.select();
-    if (!copy) return;
-    const markCopied = () => { copyDiag.textContent = "已复制诊断日志"; };
-    if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).then(markCopied, () => { document.execCommand("copy"); markCopied(); });
-    else { document.execCommand("copy"); markCopied(); }
+    if (copy) copyText(text, () => { copyDiag.textContent = "已复制诊断日志"; });
   };
   diagnose.onclick = () => openDiag(false);
   copyDiag.onclick = () => openDiag(true);
@@ -440,7 +472,7 @@ export function buildPublishPanel(body: HTMLElement): void {
 
   body.classList.add("ks-pub-publish-layout");
   const summaryCard = el("div", "ks-pub-summary-card");
-  summaryCard.append(progressText, progress, status, humanNotice, errors, controls, recover, pauseHint);
+  summaryCard.append(progressText, progress, batchMeta, status, humanNotice, errors, controls, recover, pauseHint);
   const fixed = el("div", "ks-pub-fixed-top");
   fixed.append(tableBar.root, drop, summaryCard);
   const scrolling = el("div", "ks-pub-scroll-content");

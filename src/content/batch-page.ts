@@ -5,47 +5,112 @@ import {
   LBL_AUDIOVISUAL_OWNER,
   LBL_COMPOSER,
   LBL_LYRICIST,
-  LBL_MUSIC_NAME,
-  LIST_HASH,
-  PANEL_ROOT_ID,
-  RE_DUPLICATE_COMPOSITION,
-  RE_SUBMIT_SUCCESS,
-  SEL_AUDIO_ITEM,
-  SEL_FOOTER_BUTTON,
-  SEL_FORM,
-  SEL_FORM_ERROR,
-  SEL_FORM_ITEM,
-  SEL_FORM_ITEM_LABEL,
-  SEL_IMG_PREVIEW,
-  SEL_LYRIC_NAME,
-  SEL_MODAL_BOX,
-  SEL_MODAL_CONFIRM_BTN,
-  SEL_MODAL_MESSAGE,
-  SEL_MODAL_WRAPPER,
-  SEL_TEXT_INPUT,
-  SEL_TOAST_ERROR,
-  SEL_TOAST_SUCCESS,
-  SUBMISSION_ERROR_EVENT,
-  SUBMISSION_EVENT,
-  TXT_CONTINUE_UPLOAD,
-  TXT_MODAL_CONFIRM,
-  TXT_SAVE_TO_LIST,
-  UPLOAD_HASH,
+  LBL_MUSIC_NAME, LIST_HASH, PANEL_ROOT_ID,
+  RE_CAPTCHA_HINT, RE_DUPLICATE_COMPOSITION, RE_LOGIN_HINT, RE_LOGIN_URL, RE_NETWORK_ERROR, RE_RATE_LIMIT, RE_SUBMIT_SUCCESS,
+  SEL_AUDIO_ITEM, SEL_FOOTER_BUTTON, SEL_FORM, SEL_FORM_ERROR, SEL_FORM_ITEM, SEL_FORM_ITEM_LABEL,
+  SEL_IMG_PREVIEW, SEL_LYRIC_NAME, SEL_MODAL_BOX, SEL_MODAL_CONFIRM_BTN, SEL_MODAL_MESSAGE, SEL_MODAL_WRAPPER,
+  SEL_TEXT_INPUT, SEL_TOAST_ERROR, SEL_TOAST_SUCCESS,
+  SUBMISSION_ERROR_EVENT, SUBMISSION_EVENT, TXT_CONTINUE_UPLOAD, TXT_MODAL_CONFIRM, TXT_SAVE_TO_LIST, UPLOAD_HASH,
 } from "./sitemap";
 
 export function wait(ms: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const abort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, ms);
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
     signal.addEventListener("abort", abort, { once: true });
   });
+}
+
+export function createWaitWake(signal?: AbortSignal): { wake: () => void; pause: (maxMs: number) => Promise<void>; dispose: () => void } {
+  let resolveCur: (() => void) | null = null;
+  let rejectAbort: ((reason?: unknown) => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onAbort = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    rejectAbort?.(signal?.reason);
+    resolveCur = null; rejectAbort = null;
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  return {
+    wake() {
+      if (!resolveCur) return;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      const r = resolveCur;
+      resolveCur = null; rejectAbort = null;
+      r();
+    },
+    pause(maxMs: number) {
+      signal?.throwIfAborted();
+      return new Promise<void>((resolve, reject) => {
+        resolveCur = resolve;
+        rejectAbort = reject;
+        timer = setTimeout(() => {
+          timer = null; resolveCur = null; rejectAbort = null;
+          resolve();
+        }, maxMs);
+      });
+    },
+    dispose() {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+export function detectAuthOrCaptchaBlock(): { code: "ERR_AUTH_EXPIRED" | "ERR_CAPTCHA_REQUIRED"; message: string } | null {
+  if (RE_LOGIN_URL.test(location.pathname) || RE_LOGIN_URL.test(location.hash) || /passport\./i.test(location.hostname)) {
+    return {
+      code: "ERR_AUTH_EXPIRED",
+      message: "需人工处理：快手登录状态已失效或跳转到登录页，请先在左侧完成登录后，再点击「继续」或「确认未提交，重填当前首」",
+    };
+  }
+  const hasVisibleCaptchaFrame = [...document.querySelectorAll('iframe[src*="captcha" i], iframe[src*="verify" i], .geetest_panel, .nc-container, .captcha-container')].some((el) => visible(el));
+  if (hasVisibleCaptchaFrame) {
+    return {
+      code: "ERR_CAPTCHA_REQUIRED",
+      message: "需人工处理：平台弹出安全/滑块验证，请先在左侧网页完成验证后，再点击「继续」或「确认未提交，重填当前首」",
+    };
+  }
+  const alerts: string[] = [];
+  for (const modal of findVisibleErrorModals()) alerts.push(modal.text);
+  for (const toast of document.querySelectorAll(SEL_TOAST_ERROR)) {
+    if (visible(toast) && toast.textContent?.trim()) alerts.push(toast.textContent.trim());
+  }
+  for (const text of alerts) {
+    if (RE_CAPTCHA_HINT.test(text)) {
+      return {
+        code: "ERR_CAPTCHA_REQUIRED",
+        message: `需人工处理：平台弹出验证提示（${text}），请在左侧完成后点击「继续」或「确认未提交，重填当前首」`,
+      };
+    }
+    if (RE_LOGIN_HINT.test(text)) {
+      return {
+        code: "ERR_AUTH_EXPIRED",
+        message: `需人工处理：登录状态已过期（${text}），请在左侧重新登录后点击「继续」或「确认未提交，重填当前首」`,
+      };
+    }
+  }
+  return null;
+}
+
+export function formatPlatformFailure(scopeLabel: string, rawMsg: string): string {
+  const msg = rawMsg.trim();
+  if (RE_CAPTCHA_HINT.test(msg)) {
+    return `需人工处理：${scopeLabel}时触发平台安全验证（${msg}），请在左侧完成验证后点「确认未提交，重填当前首」`;
+  }
+  if (RE_LOGIN_HINT.test(msg)) {
+    return `需人工处理：快手登录状态已过期（${msg}），请在左侧重新登录后点「确认未提交，重填当前首」`;
+  }
+  if (RE_RATE_LIMIT.test(msg)) {
+    return `需人工处理：平台提示操作频繁/限流（${msg}），建议等待 1～3 分钟后点「确认未提交，重填当前首」`;
+  }
+  if (RE_NETWORK_ERROR.test(msg)) {
+    return `需人工处理：${scopeLabel}遇到网络异常或超时（${msg}），请检查网络后点「确认未提交，重填当前首」`;
+  }
+  return `${scopeLabel}失败：${msg}（可核对素材修正后重填，或点「跳过当前首」跳过该曲）`;
 }
 
 function visible(element: Element | null): element is HTMLElement {
@@ -164,14 +229,19 @@ export async function waitForFreshUploadPage(signal: AbortSignal): Promise<void>
     if (isOnUploadPage() && getForm()) {
       if (isBlankUploadForm()) return;
       sawOccupied = true;
+    } else {
+      const blocked = detectAuthOrCaptchaBlock();
+      if (blocked) throw new KsPubError(blocked.code, blocked.message);
     }
-    await wait(200, signal);
+    await wait(120, signal);
   }
+  const blocked = detectAuthOrCaptchaBlock();
+  if (blocked) throw new KsPubError(blocked.code, blocked.message);
   throw new KsPubError(
     sawOccupied ? "ERR_UPLOAD_FORM_OCCUPIED" : "ERR_FORM_NOT_FOUND",
     sawOccupied
       ? "当前上传页仍有未清空内容，已停止，避免覆盖"
-      : "未找到空白词曲上传表单，请检查登录状态或刷新页面后重试",
+      : "未找到空白词曲上传表单，请检查是否已登录快手音乐开放平台或刷新页面后重试",
     { sawOccupied },
   );
 }
@@ -274,76 +344,62 @@ export async function submitAndWait(opts: SubmitWaitOpts): Promise<void> {
   let duplicate = "";
   const waitingSince = Date.now();
 
+  const waiter = createWaitWake(signal);
   const onAccepted = (event: MessageEvent) => {
     const data = event.data as SubmissionSuccessPayload | undefined;
     if (
-      !clicked ||
-      event.source !== window ||
-      event.origin !== location.origin ||
-      data?.type !== SUBMISSION_EVENT ||
-      !Number.isFinite(data.startedAt) ||
-      (data.startedAt ?? 0) < waitingSince
-    ) {
-      return;
-    }
+      !clicked || event.source !== window || event.origin !== location.origin ||
+      data?.type !== SUBMISSION_EVENT || !Number.isFinite(data.startedAt) || (data.startedAt ?? 0) < waitingSince
+    ) return;
     if (data.musicName && musicName && data.musicName !== musicName) return;
     success = true;
+    waiter.wake();
   };
 
   const onRejected = (event: MessageEvent) => {
     const data = event.data as SubmissionErrorPayload | undefined;
     if (
-      !clicked ||
-      event.source !== window ||
-      event.origin !== location.origin ||
-      data?.type !== SUBMISSION_ERROR_EVENT ||
-      !Number.isFinite(data.startedAt) ||
-      (data.startedAt ?? 0) < waitingSince
-    ) {
-      return;
-    }
+      !clicked || event.source !== window || event.origin !== location.origin ||
+      data?.type !== SUBMISSION_ERROR_EVENT || !Number.isFinite(data.startedAt) || (data.startedAt ?? 0) < waitingSince
+    ) return;
     const msg = data.errorMsg?.trim() || "平台提交返回失败";
     if (RE_DUPLICATE_COMPOSITION.test(msg)) duplicate = msg;
     else failure = msg;
+    waiter.wake();
   };
 
   const inspectDom = () => {
+    let hit = false;
     if (clicked) {
       for (const el of document.querySelectorAll(SEL_TOAST_SUCCESS)) {
         const text = el.textContent?.trim() ?? "";
         if (visible(el) && text && baselineSuccess.get(el) !== text && RE_SUBMIT_SUCCESS.test(text)) {
-          success = true;
+          success = true; hit = true;
         }
       }
     }
     for (const el of document.querySelectorAll(SEL_TOAST_ERROR)) {
       const text = el.textContent?.trim() ?? "";
       if (visible(el) && text && baselineError.get(el) !== text) {
-        if (RE_DUPLICATE_COMPOSITION.test(text)) duplicate = text;
-        else failure = text;
+        if (RE_DUPLICATE_COMPOSITION.test(text)) duplicate = text; else failure = text;
+        hit = true;
       }
     }
     for (const el of document.querySelectorAll(SEL_FORM_ERROR)) {
       const text = el.textContent?.trim() ?? "";
-      if (visible(el) && text && baselineFormErr.get(el) !== text) {
-        failure = text;
-      }
+      if (visible(el) && text && baselineFormErr.get(el) !== text) { failure = text; hit = true; }
     }
     for (const modal of findVisibleErrorModals()) {
       if (baselineModals.get(modal.box) !== modal.text) {
-        if (RE_DUPLICATE_COMPOSITION.test(modal.text)) duplicate = modal.text;
-        else failure = modal.text;
+        if (RE_DUPLICATE_COMPOSITION.test(modal.text)) duplicate = modal.text; else failure = modal.text;
+        hit = true;
       }
     }
+    if (hit) waiter.wake();
   };
 
   const observer = new MutationObserver(inspectDom);
-  observer.observe(document.documentElement, {
-    subtree: true,
-    childList: true,
-    characterData: true,
-    attributes: true,
-  });
+  observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
 
   const onClick = (event: MouseEvent) => {
     const button = (event.target as Element | null)?.closest<HTMLButtonElement>(SEL_FOOTER_BUTTON);
@@ -389,24 +445,33 @@ export async function submitAndWait(opts: SubmitWaitOpts): Promise<void> {
         throw new DuplicateCompositionError(duplicate);
       }
       if (failure) {
-        throw new KsPubError("ERR_SUBMIT_XHR", `平台提交失败：${failure}`, { musicName, failure });
+        throw new KsPubError("ERR_SUBMIT_XHR", formatPlatformFailure("平台提交", failure), { musicName, failure });
       }
       if (clicked && deadline === Infinity) deadline = Date.now() + 60_000;
       if (Date.now() > deadline) {
+        const blocked = detectAuthOrCaptchaBlock();
+        if (blocked) throw new KsPubError(blocked.code, blocked.message, { musicName });
         throw new KsPubError("ERR_SUBMIT_TIMEOUT", "提交结果超时未确认，请先到作品列表核实；不会自动重复提交", { musicName });
       }
-      await wait(150, signal);
+      await waiter.pause(150);
     }
 
     recordDiag("info", "submit", "SUBMIT_OK", `提交成功：${musicName}`, { usedButtonText });
 
     if (usedButtonText !== TXT_SAVE_TO_LIST) {
-      const resetDeadline = Date.now() + 10_000;
-      while (Date.now() < resetDeadline && isOnUploadPage() && !isBlankUploadForm()) {
-        await wait(100, signal);
+      const formObserver = new MutationObserver(() => waiter.wake());
+      const curForm = getForm();
+      if (curForm) formObserver.observe(curForm, { subtree: true, childList: true, characterData: true, attributes: true });
+      try {
+        const resetDeadline = Date.now() + 10_000;
+        while (Date.now() < resetDeadline && isOnUploadPage() && !isBlankUploadForm()) {
+          await waiter.pause(60);
+        }
+      } finally {
+        formObserver.disconnect();
       }
     } else {
-      await wait(200, signal);
+      await waiter.pause(120);
     }
   } catch (error) {
     if (!signal.aborted && !(error instanceof DuplicateCompositionError)) {
@@ -414,6 +479,7 @@ export async function submitAndWait(opts: SubmitWaitOpts): Promise<void> {
     }
     throw error;
   } finally {
+    waiter.dispose();
     onHumanAction?.("");
     observer.disconnect();
     document.removeEventListener("click", onClick, true);

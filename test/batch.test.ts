@@ -83,6 +83,7 @@ test("自动批量发布两首：提交前先持久化状态，末首遵循 fini
   assert.equal(b.phase, "navigating");
   assert.equal(b.items[0]?.status, "submitted");
   assert.equal(submits[0]?.useSaveToList, false);
+  assert.equal(events.filter((e) => e === "save:ready:1").length, 0);
 
   await runBatch(b, port, signal);
   assert.equal(b.phase, "done");
@@ -154,9 +155,10 @@ test("中断恢复与流式扫描等待栅栏工作正常", async () => {
   b.phase = "navigating";
   const { submits, port, signal } = makeDriver(b);
 
-  // 第 1 首完成时因为仍在扫描，不应点保存至列表，并进入 waiting
+  // 第 1 首完成时队列仍有第 2 首，应直接推进 navigating 而非提前进入 waiting，且不应点保存至列表
   await runBatch(b, port, signal);
-  b.phase = "navigating";
+  assert.equal(b.phase, "navigating");
+  assert.equal(b.index, 1);
   await runBatch(b, port, signal);
   assert.equal(b.phase, "waiting");
   assert.equal(submits[1]?.useSaveToList, false);
@@ -192,7 +194,7 @@ test("缺失必填项或空歌词时填完可用信息后暂停提示人工处�
   assert.equal(b.paused, true);
   assert.equal(b.phase, "review");
   assert.equal(b.index, 0);
-  assert.match(b.message, /需人工处理（缺少作曲、歌词文件为空）/);
+  assert.match(b.message, /需人工处理「甲」（缺少作曲、歌词文件为空）/);
   assert.ok(!events.some((e) => e.startsWith("submit:")));
 
   prepareCurrentSkip(b);
@@ -203,10 +205,15 @@ test("缺失必填项或空歌词时填完可用信息后暂停提示人工处�
 
   assert.deepEqual(
     findManualInterventionIssues(
-      { ...b.items[0]!.job, lyricist: "", composer: "" },
+      {
+        ...b.items[0]!.job,
+        musicName: "12345678901234567890123456789012",
+        lyricist: "",
+        composer: "",
+      },
       new File([], "empty.txt"),
     ),
-    ["缺少词作者", "缺少曲作者"],
+    ["歌曲名称超过30字（当前32字，需精简2字）", "缺少词作者", "缺少曲作者"],
   );
 });
 

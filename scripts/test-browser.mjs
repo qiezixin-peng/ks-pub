@@ -225,10 +225,10 @@ function buildMockHtml(scenario) {
 
       // 曲谱 / 权利证明埋点：插件不得触碰
       form.querySelector('[data-field="sheetMusic"] input').addEventListener("change", () => {
-        fetch("/__e2e/touched?field=sheetMusic", { method: "POST" });
+        fetch("/__e2e/touched?field=sheetMusic", { method: "POST", signal: AbortSignal.timeout(5000) });
       });
       form.querySelector('[data-field="rights"] input').addEventListener("change", () => {
-        fetch("/__e2e/touched?field=rights", { method: "POST" });
+        fetch("/__e2e/touched?field=rights", { method: "POST", signal: AbortSignal.timeout(5000) });
       });
 
       // 播放器截图
@@ -241,6 +241,7 @@ function buildMockHtml(scenario) {
         const img = new Image();
         await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
         if (img.width < 640 || img.height < 640 || img.width !== img.height) {
+          URL.revokeObjectURL(url);
           showToast("warning", file.name + "文件尺寸不符合要求，请重新上传");
           return;
         }
@@ -310,15 +311,12 @@ function buildMockHtml(scenario) {
       });
 
       function resetForm() {
+        for (const img of shotSlots.querySelectorAll("img")) URL.revokeObjectURL(img.src);
+        for (const aud of audioSlots.querySelectorAll("audio")) { const s = aud.getAttribute("src"); if (s) URL.revokeObjectURL(s); }
         state.uploadType = 1;
-        state.musicName = "";
-        state.actor = "";
-        state.lyricist = "";
-        state.composer = "";
-        state.audiovisualOwner = "";
+        state.musicName = state.actor = state.lyricist = state.composer = state.audiovisualOwner = state.lyricKey = "";
         state.thirdPartyPlayerScreenshotsKey = [];
         state.musicKey = [];
-        state.lyricKey = "";
         for (const inp of form.querySelectorAll("input.el-input__inner")) inp.value = "";
         for (const r of form.querySelectorAll("label.el-radio")) {
           const isFirst = r.dataset.type === "1";
@@ -381,12 +379,14 @@ let activeScenario = "auto-batch";
 let submissions = [];
 let touched = { sheetMusic: false, rights: false, dupModalConfirm: false };
 let seq = 0;
+let rateLimitRemaining = 0;
 
 function resetServerState(scenario) {
   activeScenario = scenario;
   submissions = [];
   touched = { sheetMusic: false, rights: false, dupModalConfirm: false };
   seq = 0;
+  rateLimitRemaining = scenario === "manual-prompts" ? 1 : 0;
 }
 
 function readJsonBody(req) {
@@ -394,51 +394,28 @@ function readJsonBody(req) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      try {
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch {
-        resolve({});
-      }
+      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
+      catch { resolve({}); }
     });
   });
 }
 
 function drainBody(req) {
-  return new Promise((resolve) => {
-    req.on("data", () => {});
-    req.on("end", resolve);
-  });
+  return new Promise((resolve) => { req.on("data", () => {}); req.on("end", resolve); });
+}
+
+function json(res, obj) {
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify(obj));
 }
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
-  if (url.pathname === "/favicon.ico") {
-    res.statusCode = 204;
-    res.end();
-    return;
-  }
-  if (url.pathname === "/content.css") {
-    res.setHeader("Content-Type", "text/css; charset=utf-8");
-    res.end(contentCss);
-    return;
-  }
-  if (url.pathname === "/test.js") {
-    res.setHeader("Content-Type", "text/javascript; charset=utf-8");
-    res.end(testScript);
-    return;
-  }
-  if (url.pathname === "/__e2e/reset" && req.method === "POST") {
-    const scenario = url.searchParams.get("scenario") || "auto-batch";
-    resetServerState(scenario);
-    res.end("ok");
-    return;
-  }
-  if (url.pathname === "/__e2e/state") {
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ scenario: activeScenario, submissions, touched }));
-    return;
-  }
+  if (url.pathname === "/favicon.ico") { res.statusCode = 204; res.end(); return; }
+  if (url.pathname === "/content.css") { res.setHeader("Content-Type", "text/css; charset=utf-8"); res.end(contentCss); return; }
+  if (url.pathname === "/test.js") { res.setHeader("Content-Type", "text/javascript; charset=utf-8"); res.end(testScript); return; }
+  if (url.pathname === "/__e2e/reset" && req.method === "POST") { resetServerState(url.searchParams.get("scenario") || "auto-batch"); res.end("ok"); return; }
+  if (url.pathname === "/__e2e/state") { json(res, { scenario: activeScenario, submissions, touched }); return; }
   if (url.pathname === "/__e2e/touched" && req.method === "POST") {
     const field = url.searchParams.get("field");
     if (field === "sheetMusic") touched.sheetMusic = true;
@@ -447,56 +424,35 @@ const server = createServer(async (req, res) => {
     res.end("ok");
     return;
   }
-  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/image") {
-    await drainBody(req);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ result: 1, fileKey: `img_${++seq}` }));
-    return;
-  }
-  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/lyric") {
-    await drainBody(req);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ result: 1, fileKey: `lyr_${++seq}` }));
-    return;
-  }
-  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/fileKey") {
-    await readJsonBody(req);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ result: 1, fileKey: `aud_${++seq}`, maxPartSize: 1048576, parallelNum: 2 }));
-    return;
-  }
+  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/image") { await drainBody(req); json(res, { result: 1, fileKey: `img_${++seq}` }); return; }
+  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/lyric") { await drainBody(req); json(res, { result: 1, fileKey: `lyr_${++seq}` }); return; }
+  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/fileKey") { await readJsonBody(req); json(res, { result: 1, fileKey: `aud_${++seq}`, maxPartSize: 1048576, parallelNum: 2 }); return; }
   if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/partFile") {
     await drainBody(req);
-    await new Promise((r) => setTimeout(r, activeScenario === "dual-zone-and-window" ? 4 : 120));
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ result: 1 }));
+    if (activeScenario !== "stress-500") await new Promise((r) => setTimeout(r, activeScenario === "dual-zone-and-window" ? 4 : 120));
+    json(res, { result: 1 });
     return;
   }
-  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/partUploadFinish") {
-    await readJsonBody(req);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ result: 1 }));
-    return;
-  }
+  if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/partUploadFinish") { await readJsonBody(req); json(res, { result: 1 }); return; }
   if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/upload/audio/check") {
     await readJsonBody(req);
-    res.setHeader("Content-Type", "application/json");
-    if (activeScenario === "audio-fail") {
-      res.end(JSON.stringify({ result: 0, error_msg: "音频检测不通过：码率过低" }));
+    if (activeScenario === "audio-fail") { json(res, { result: 0, error_msg: "音频检测不通过：码率过低" }); return; }
+    if (activeScenario === "manual-prompts" && rateLimitRemaining > 0) {
+      rateLimitRemaining--;
+      json(res, { result: 0, error_msg: "操作过于频繁，请稍后再试" });
       return;
     }
-    res.end(JSON.stringify({ result: 1 }));
+    json(res, { result: 1 });
     return;
   }
   if (req.method === "POST" && url.pathname === "/rest/kd/music/business/authorization/composition/uploadMusicComposition") {
     const body = await readJsonBody(req);
-    res.setHeader("Content-Type", "application/json");
     if (activeScenario === "duplicate-skip" && body.musicName === "一抹春妆赴春光") {
-      res.end(JSON.stringify({ result: 30021, error_msg: "您已上传过此作品请于修改原作品信息后重新提交即可" }));
+      json(res, { result: 30021, error_msg: "您已上传过此作品请于修改原作品信息后重新提交即可" });
       return;
     }
     submissions.push(body);
-    res.end(JSON.stringify({ result: 1 }));
+    json(res, { result: 1 });
     return;
   }
 

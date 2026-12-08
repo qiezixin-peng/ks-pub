@@ -1,6 +1,7 @@
 // publish.ts — 快手音乐「词曲上传」页面驱动器：
 // 选择「词曲作品」，填歌名/歌手/词曲作者，留空「录音录像创作者」，仅上传播放器截图/音频/歌词，跳过曲谱/权利证明。
 import type { CompositionJob, LogLine, PublishStep, UploadType } from "../lib/types";
+import { createWaitWake, detectAuthOrCaptchaBlock, formatPlatformFailure } from "./batch-page";
 import { KsPubError, captureDomDiagnostics, recordDiag, recordError } from "./diagnostics";
 import {
   CLASS_IMG_IDLE, CLASS_LYRIC_ERROR, CLASS_UPLOAD_FULL,
@@ -46,7 +47,11 @@ function normalizeLabel(text: string | null | undefined): string {
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   const check = () => {
     signal?.throwIfAborted();
-    if (!isOnUploadPage()) throw new KsPubError("ERR_NOT_UPLOAD_PAGE", "页面已离开词曲上传页，已停止当前填写", { hash: location.hash });
+    if (!isOnUploadPage()) {
+      const blocked = detectAuthOrCaptchaBlock();
+      if (blocked) throw new KsPubError(blocked.code, blocked.message, { hash: location.hash });
+      throw new KsPubError("ERR_NOT_UPLOAD_PAGE", "页面已离开词曲上传页，已停止当前填写", { hash: location.hash });
+    }
   };
   await Promise.resolve();
   check();
@@ -60,6 +65,8 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 function findForm(): HTMLElement {
   const form = document.querySelector<HTMLElement>(SEL_FORM);
   if (!form || !visible(form)) {
+    const blocked = detectAuthOrCaptchaBlock();
+    if (blocked) throw new KsPubError(blocked.code, blocked.message);
     throw new KsPubError("ERR_FORM_NOT_FOUND", "未找到快手词曲上传表单，请确认已登录并处于词曲上传页");
   }
   return form;
@@ -97,9 +104,9 @@ async function selectUploadType(form: HTMLElement, uploadType: UploadType, signa
     target.scrollIntoView({ block: "center" });
     target.click();
     const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline && !isChecked()) await sleep(50, signal);
+    while (Date.now() < deadline && !isChecked()) await sleep(25, signal);
     if (!isChecked()) throw new KsPubError("ERR_FIELD_MISMATCH", `无法选中上传类型「${uploadType}」`, { uploadType });
-    await sleep(80, signal);
+    await sleep(25, signal);
   }
 }
 
@@ -121,15 +128,11 @@ async function fillTextField(
   }
   input.scrollIntoView({ block: "center" });
   nativeSet(input, value);
-  await sleep(40, signal);
+  await sleep(16, signal);
   const maxLen = input.maxLength > 0 ? input.maxLength : 0;
   const expected = allowOverLimit && maxLen > 0 && value.length > maxLen ? value.slice(0, maxLen) : value;
   if (input.value !== expected && !(allowOverLimit && input.value.length > 0)) {
-    throw new KsPubError("ERR_FIELD_MISMATCH", `字段「${labelText}」回填校验失败（期望「${value}」，实际「${input.value}」）`, {
-      field: labelText,
-      expected: value,
-      actual: input.value,
-    });
+    throw new KsPubError("ERR_FIELD_MISMATCH", `字段「${labelText}」回填校验失败（期望「${value}」，实际「${input.value}」）`, { field: labelText, expected: value, actual: input.value });
   }
 }
 
@@ -138,15 +141,9 @@ async function ensureFieldEmpty(form: HTMLElement, labelText: string, signal?: A
   if (!item) throw new KsPubError("ERR_FIELD_MISSING", `未找到字段「${labelText}」`, { field: labelText });
   const input = item.querySelector<HTMLInputElement>(SEL_TEXT_INPUT);
   if (!input) throw new KsPubError("ERR_FIELD_MISSING", `字段「${labelText}」输入框缺失`, { field: labelText });
+  if (input.value !== "") { nativeSet(input, ""); await sleep(16, signal); }
   if (input.value !== "") {
-    nativeSet(input, "");
-    await sleep(40, signal);
-  }
-  if (input.value !== "") {
-    throw new KsPubError("ERR_FIELD_MISMATCH", `字段「${labelText}」必须为空，当前值「${input.value}」`, {
-      field: labelText,
-      actual: input.value,
-    });
+    throw new KsPubError("ERR_FIELD_MISMATCH", `字段「${labelText}」必须为空，当前值「${input.value}」`, { field: labelText, actual: input.value });
   }
 }
 
@@ -159,21 +156,12 @@ function validateScreenshotDimensions(file: File): Promise<{ width: number; heig
       const height = img.naturalHeight || img.height;
       URL.revokeObjectURL(url);
       if (width < MIN_SCREENSHOT_SIZE || height < MIN_SCREENSHOT_SIZE || width !== height) {
-        reject(
-          new KsPubError(
-            "ERR_SCREENSHOT_DIMS",
-            `播放器截图「${file.name}」尺寸为 ${width}×${height}，平台要求正方形且不小于 ${MIN_SCREENSHOT_SIZE}×${MIN_SCREENSHOT_SIZE}`,
-            { fileName: file.name, width, height },
-          ),
-        );
+        reject(new KsPubError("ERR_SCREENSHOT_DIMS", `播放器截图「${file.name}」尺寸为 ${width}×${height}，平台要求正方形且不小于 ${MIN_SCREENSHOT_SIZE}×${MIN_SCREENSHOT_SIZE}`, { fileName: file.name, width, height }));
         return;
       }
       resolve({ width, height });
     };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new KsPubError("ERR_SCREENSHOT_DIMS", `无法解析播放器截图「${file.name}」，请检查图片文件是否损坏`, { fileName: file.name }));
-    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new KsPubError("ERR_SCREENSHOT_DIMS", `无法解析播放器截图「${file.name}」，请检查图片文件是否损坏`, { fileName: file.name })); };
     img.src = url;
   });
 }
@@ -245,6 +233,7 @@ async function uploadAndWait(opts: {
 
   const startedAt = Date.now();
   let xhrError = "";
+  const waiter = createWaitWake(signal);
 
   const onMessage = (event: MessageEvent) => {
     const data = event.data as UploadEventData | undefined;
@@ -253,10 +242,12 @@ async function uploadAndWait(opts: {
       data?.type !== UPLOAD_EVENT || data.kind !== kind ||
       !Number.isFinite(data.startedAt) || (data.startedAt ?? 0) < startedAt
     ) return;
-    if (data.ok === false) xhrError = data.errorMsg?.trim() || `${labelText}接口返回失败`;
+    if (data.ok === false) { xhrError = data.errorMsg?.trim() || `${labelText}接口返回失败`; waiter.wake(); }
     else if (data.ok === true && data.stage === "partFile") onProgress?.(`${labelText}分片上传中`);
   };
 
+  const domObserver = new MutationObserver(() => waiter.wake());
+  domObserver.observe(item, { subtree: true, childList: true, characterData: true, attributes: true });
   window.addEventListener("message", onMessage);
   recordDiag("info", "upload", "UPLOAD_START", `开始上传${labelText}：${file.name}`, { kind, fileName: file.name, size: file.size });
 
@@ -269,21 +260,18 @@ async function uploadAndWait(opts: {
 
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
-      if (xhrError) throw new KsPubError("ERR_UPLOAD_XHR", `${labelText}上传失败：${xhrError}`, { kind, fileName: file.name });
+      if (xhrError) throw new KsPubError("ERR_UPLOAD_XHR", formatPlatformFailure(`${labelText}上传`, xhrError), { kind, fileName: file.name });
 
       const toast = findRelevantErrorToast(baselineErrors, file.name, siblingFileNames);
-      if (toast?.direct) throw new KsPubError("ERR_UPLOAD_TOAST", `${labelText}上传失败：${toast.text}`, { kind, fileName: file.name });
+      if (toast?.direct) throw new KsPubError("ERR_UPLOAD_TOAST", formatPlatformFailure(`${labelText}上传`, toast.text), { kind, fileName: file.name });
       genericToastSince = toast ? (genericToastSince ?? Date.now()) : null;
       if (toast && Date.now() - (genericToastSince ?? Date.now()) >= 500) {
-        throw new KsPubError("ERR_UPLOAD_TOAST", `${labelText}上传失败：${toast.text}`, { kind, fileName: file.name });
+        throw new KsPubError("ERR_UPLOAD_TOAST", formatPlatformFailure(`${labelText}上传`, toast.text), { kind, fileName: file.name });
       }
 
       const liveItem = findFormItem(findForm(), labelText) ?? item;
       const pct = readProgressPercent(liveItem, progressSelector);
-      if (pct && pct !== lastPct) {
-        lastPct = pct;
-        onProgress?.(`${labelText}上传 ${pct}`);
-      }
+      if (pct && pct !== lastPct) { lastPct = pct; onProgress?.(`${labelText}上传 ${pct}`); }
       if (isComplete(liveItem)) {
         recordDiag("info", "upload", "UPLOAD_DONE", `${labelText}上传完成：${file.name}`, { kind, elapsedMs: Date.now() - startedAt });
         return;
@@ -292,15 +280,19 @@ async function uploadAndWait(opts: {
       const domErr = isDomFailed?.(liveItem) ?? "";
       domFailSince = domErr ? (domFailSince ?? Date.now()) : null;
       if (domErr && Date.now() - (domFailSince ?? Date.now()) >= 350) {
-        throw new KsPubError("ERR_UPLOAD_DOM_FAIL", `${labelText}上传失败：${domErr}`, { kind, fileName: file.name });
+        throw new KsPubError("ERR_UPLOAD_DOM_FAIL", formatPlatformFailure(`${labelText}上传`, domErr), { kind, fileName: file.name });
       }
-      await sleep(150, signal);
+      await waiter.pause(150);
     }
 
+    const blocked = detectAuthOrCaptchaBlock();
+    if (blocked) throw new KsPubError(blocked.code, blocked.message, { kind, fileName: file.name });
     throw new KsPubError("ERR_UPLOAD_TIMEOUT", `${labelText}上传超时（超过 ${Math.round(timeoutMs / 1000)} 秒未完成）`, {
       kind, fileName: file.name, timeoutMs,
     });
   } finally {
+    domObserver.disconnect();
+    waiter.dispose();
     window.removeEventListener("message", onMessage);
   }
 }
@@ -448,15 +440,9 @@ export async function runPublish(
     const screenshotItem = findFormItem(finalForm, LBL_SCREENSHOT);
     const audioItem = findFormItem(finalForm, LBL_AUDIO);
     const lyricItem = findFormItem(finalForm, LBL_LYRIC);
-    if (!screenshotItem || !isScreenshotDone(screenshotItem)) {
-      throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：播放器截图未处于完成状态");
-    }
-    if (!audioItem || !isAudioDone(audioItem)) {
-      throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：音频未处于完成状态");
-    }
-    if (hasValidLyric && (!lyricItem || !isLyricDone(lyricItem))) {
-      throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：歌词文件未处于完成状态");
-    }
+    if (!screenshotItem || !isScreenshotDone(screenshotItem)) throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：播放器截图未处于完成状态");
+    if (!audioItem || !isAudioDone(audioItem)) throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：音频未处于完成状态");
+    if (hasValidLyric && (!lyricItem || !isLyricDone(lyricItem))) throw new KsPubError("ERR_FINAL_AUDIT", "提交前终检失败：歌词文件未处于完成状态");
 
     const formErrors = [...finalForm.querySelectorAll(SEL_FORM_ERROR)]
       .filter((el) => {
@@ -471,9 +457,7 @@ export async function runPublish(
       })
       .map((el) => el.textContent?.trim())
       .filter(Boolean);
-    if (formErrors.length) {
-      throw new KsPubError("ERR_FINAL_AUDIT", `提交前终检发现表单校验错误：${formErrors.join("；")}`, { formErrors });
-    }
+    if (formErrors.length) throw new KsPubError("ERR_FINAL_AUDIT", `提交前终检发现表单校验错误：${formErrors.join("；")}`, { formErrors });
 
     const submitBtns = [...document.querySelectorAll<HTMLButtonElement>(SEL_FOOTER_BUTTON)].filter(
       (btn) => visible(btn) && (btn.textContent?.trim() === TXT_CONTINUE_UPLOAD || btn.textContent?.trim() === TXT_SAVE_TO_LIST),
@@ -486,9 +470,7 @@ export async function runPublish(
     recordDiag("info", "publish", "REVIEW_READY", `终检通过，待提交：${job.musicName}`);
     return { ok: true, step: "review" };
   } catch (error) {
-    if (!signal?.aborted) {
-      recordError("publish", error, { dom: captureDomDiagnostics() });
-    }
+    if (!signal?.aborted) recordError("publish", error, { dom: captureDomDiagnostics() });
     throw error;
   }
 }

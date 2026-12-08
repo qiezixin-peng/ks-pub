@@ -106,5 +106,13 @@ export const RE_SUBMIT_SUCCESS = /^操作成功$/;
 export const RE_DUPLICATE_COMPOSITION =
   /(?:您)?已上传过(?:该|此)?(?:词曲|歌曲|作品)|修改原作品信息后重新提交|(?:该|此)?(?:词曲|歌曲|作品)已存在|请勿重复(?:上传|提交)|重复上传/;
 
+export const RE_LOGIN_URL = /(?:^|\/)(?:login|passport)(?:\/|$|\?)/i;
+export const RE_LOGIN_HINT = /请先登录|登录已?过期|未登录|需要重新登录|会话(?:已)?失效|session\s*expired/i;
+export const RE_CAPTCHA_HINT = /安全验证|滑块|请完成验证|图形验证|验证码|人机验证|行为验证|异常访问|captcha/i;
+export const RE_RATE_LIMIT =
+  /操作(?:过于)?频繁|请求(?:过于)?频繁|触发限流|请稍后再试|系统繁忙|今日(?:上传|提交)?已达上限|次数上限|too\s*many\s*requests|rate\s*limit/i;
+export const RE_NETWORK_ERROR =
+  /网络(?:错误|异常|超时|断开)|network\s*error|failed\s*to\s*fetch|timeout|timed?\s*out|请求超时|连接失败/i;
+
 /** 播放器截图最小尺寸要求（正方形 >= 640×640）。 */
 export const MIN_SCREENSHOT_SIZE = 640;
