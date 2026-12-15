@@ -1,5 +1,5 @@
 // publish.ts — 快手音乐「词曲上传」页面驱动器：
-// 选择「词曲作品」，填歌名/歌手/词曲作者，留空「录音录像创作者」，仅上传播放器截图/音频/歌词，跳过曲谱/权利证明。
+// 选择「词曲作品」，填歌名/歌手/词曲作者，按表格按需填写「录音录像创作者」（空白或缺失跳过），仅上传播放器截图/音频/歌词，跳过曲谱/权利证明。
 import type { CompositionJob, LogLine, PublishStep, UploadType } from "../lib/types";
 import { createWaitWake, detectAuthOrCaptchaBlock, formatPlatformFailure } from "./batch-page";
 import { KsPubError, captureDomDiagnostics, recordDiag, recordError } from "./diagnostics";
@@ -359,8 +359,12 @@ export async function runPublish(
     await fillTextField(form, LBL_ACTOR, job.actor, signal, hasManual);
     if (job.uploadType !== "曲作品") await fillTextField(form, LBL_LYRICIST, job.lyricist, signal, hasManual);
     if (job.uploadType !== "词作品") await fillTextField(form, LBL_COMPOSER, job.composer, signal, hasManual);
-    await ensureFieldEmpty(form, LBL_AUDIOVISUAL_OWNER, signal);
-    emit("fields", true, `文本字段已填完：歌名「${job.musicName}」，歌手「${job.actor}」，词/曲来源：${job.creditSource || "歌词/默认"}，录音录像创作者留空不填`);
+    if (job.audiovisualOwner) {
+      await fillTextField(form, LBL_AUDIOVISUAL_OWNER, job.audiovisualOwner, signal, hasManual);
+    } else if (findFormItem(form, LBL_AUDIOVISUAL_OWNER)) {
+      await ensureFieldEmpty(form, LBL_AUDIOVISUAL_OWNER, signal);
+    }
+    emit("fields", true, `文本字段已填完：歌名「${job.musicName}」，歌手「${job.actor}」，词/曲来源：${job.creditSource || "歌词/默认"}，录音录像创作者：${job.audiovisualOwner || "空白跳过"}`);
     recordDiag("info", "publish", "FIELDS_OK", `字段填写完成：${job.musicName}`);
 
     const sharedBaselineErrors = snapshotErrorNodes();
@@ -428,7 +432,9 @@ export async function runPublish(
       [LBL_ACTOR, job.actor],
       ...(job.uploadType !== "曲作品" ? [[LBL_LYRICIST, job.lyricist] as [string, string]] : []),
       ...(job.uploadType !== "词作品" ? [[LBL_COMPOSER, job.composer] as [string, string]] : []),
-      [LBL_AUDIOVISUAL_OWNER, ""],
+      ...(job.audiovisualOwner || findFormItem(finalForm, LBL_AUDIOVISUAL_OWNER)
+        ? [[LBL_AUDIOVISUAL_OWNER, job.audiovisualOwner] as [string, string]]
+        : []),
     ];
     for (const [label, expected] of checks) {
       const actual = findFormItem(finalForm, label)?.querySelector<HTMLInputElement>(SEL_TEXT_INPUT)?.value ?? "";

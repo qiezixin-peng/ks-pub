@@ -381,7 +381,11 @@ test("applyCreditTableToJob 支持补导/替换/清空表格无损重算并遵�
     rowCount: 1,
     updatedAt: 1,
     byArtistFullTitle: {
-      [`${normalizeMatchKey("歌手X")}||${normalizeMatchKey("晚风")}`]: { lyricist: "表词人", composer: "表曲人" },
+      [`${normalizeMatchKey("歌手X")}||${normalizeMatchKey("晚风")}`]: {
+        lyricist: "表词人",
+        composer: "表曲人",
+        audiovisualOwner: "表录音人",
+      },
     },
     byArtistBaseTitle: {},
     byFullTitle: {},
@@ -391,13 +395,17 @@ test("applyCreditTableToJob 支持补导/替换/清空表格无损重算并遵�
   assert.equal(applyCreditTableToJob(job, table), true);
   assert.equal(job.lyricist, "表词人");
   assert.equal(job.composer, "表曲人");
+  assert.equal(job.audiovisualOwner, "表录音人");
+  assert.equal(job.tableMatched, true);
   assert.equal(job.creditSource, "表格");
   assert.equal(applyCreditTableToJob(job, table), false);
 
-  // 清空表格后无损恢复为歌词 txt + 默认 /
+  // 清空表格后无损恢复为歌词 txt + 默认 /，并清空录音录像创作者
   assert.equal(applyCreditTableToJob(job, null), true);
   assert.equal(job.lyricist, "原词人");
   assert.equal(job.composer, "/");
+  assert.equal(job.audiovisualOwner, "");
+  assert.equal(job.tableMatched, undefined);
   assert.equal(job.creditSource, "歌词+默认/");
 
   // 仅曲作品不应填充词作者
@@ -405,4 +413,59 @@ test("applyCreditTableToJob 支持补导/替换/清空表格无损重算并遵�
   applyCreditTableToJob(job, table);
   assert.equal(job.lyricist, "");
   assert.equal(job.composer, "表曲人");
+});
+
+test("stemName 与 resolveSongAndActor 正确保护同名叫 Speed Up 的歌曲不反转歌手与歌名", () => {
+  assert.equal(stemName("Speed Up.wav"), "Speed Up");
+  assert.equal(stemName("Speed Up（加速版）.mp3"), "Speed Up");
+  assert.equal(stemName("夜曲 Speed Up.wav"), "夜曲");
+
+  assert.deepEqual(
+    resolveSongAndActor("忘了我吧-Speed Up（加速版）", "忘了我吧-Speed Up（加速版）", ["Speed Up（加速版）"]),
+    { songName: "Speed Up（加速版）", actor: "忘了我吧" },
+  );
+  assert.deepEqual(
+    resolveSongAndActor("忘了我吧-Speed Up（降速版）", "忘了我吧-Speed Up（降速版）", ["Speed Up（降速版）"]),
+    { songName: "Speed Up（降速版）", actor: "忘了我吧" },
+  );
+  assert.deepEqual(
+    resolveSongAndActor("音融三喜-Speed Up", "音融三喜-Speed Up", ["Speed Up"]),
+    { songName: "Speed Up", actor: "音融三喜" },
+  );
+
+  const table: CreditTableIndex = {
+    fileNames: ["speed.xlsx"],
+    rowCount: 1,
+    updatedAt: 1,
+    hasAudiovisualOwnerCol: true,
+    audiovisualOwnerRowCount: 1,
+    byArtistFullTitle: {
+      [`${normalizeMatchKey("音融三喜")}||${normalizeMatchKey("Speed Up")}`]: {
+        lyricist: "听见极光/克莱多",
+        composer: "听见极光/克莱多",
+        audiovisualOwner: "听见极光\\克莱多",
+      },
+    },
+    byArtistBaseTitle: {},
+    byFullTitle: {},
+    byBaseTitle: {},
+  };
+  const items = parseBatchJobs({
+    creditTable: table,
+    files: [
+      fp("批/音融三喜-Speed Up/音融三喜-Speed Up.mp3", "m1"),
+      fp("批/音融三喜-Speed Up/Speed Up.png", "p1"),
+      fp("批/音融三喜-Speed Up/音融三喜-Speed Up.txt", ""),
+      fp("批/歌手Z-未命中曲/歌手Z-未命中曲.mp3", "m2"),
+      fp("批/歌手Z-未命中曲/未命中曲.png", "p2"),
+    ],
+    textByRelPath: { "批/音融三喜-Speed Up/音融三喜-Speed Up.txt": "" },
+  });
+  assert.equal(items.length, 2);
+  const hitItem = items.find((i) => i.job.actor === "音融三喜")!;
+  assert.equal(hitItem.job.musicName, "Speed Up");
+  assert.equal(hitItem.job.tableMatched, true);
+  assert.equal(hitItem.job.audiovisualOwner, "听见极光\\克莱多");
+  const missItem = items.find((i) => i.job.actor === "歌手Z")!;
+  assert.equal(missItem.job.tableMatched, false);
 });

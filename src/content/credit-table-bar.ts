@@ -62,8 +62,14 @@ export function createCreditTableBar(opts: {
     current = table;
     if (table) {
       const names = table.fileNames.join("、");
-      info.textContent = `已载入：${names}（${table.rowCount} 条，可拖入替换）`;
-      info.title = `${names}（${table.rowCount} 条）；优先使用表格词曲，缺项回退 txt，再缺失填 /`;
+      const aoPart =
+        table.hasAudiovisualOwnerCol === true
+          ? `，含录音录像创作者 ${table.audiovisualOwnerRowCount ?? 0} 条`
+          : table.hasAudiovisualOwnerCol === false
+            ? "，不含录音录像创作者列"
+            : "";
+      info.textContent = `已载入：${names}（${table.rowCount} 条${aoPart}，可拖入替换）`;
+      info.title = `${names}（${table.rowCount} 条${aoPart}）；优先使用表格词曲与录音录像创作者，缺项回退 txt/空白`;
       pickBtn.textContent = "替换表格";
       clearBtn.hidden = false;
       clearBtn.disabled = disabledState;

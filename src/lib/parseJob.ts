@@ -85,12 +85,15 @@ export function parseCredits(text: string): { lyricist: string | null; composer:
   return { lyricist, composer };
 }
 
-/** 仅剥离变速/版本后缀，不误伤名字中的点号（如歌手名「晚安.wav」）。 */
+/** 仅剥离变速/版本后缀，不误伤名字中的点号（如歌手名「晚安.wav」）或整首歌名（如「Speed Up」）。 */
 function stripTempoSuffix(text: string): string {
-  return normalizeUnicode(text)
-    .replace(/[（(][^（）()]*(?:版|\d+(?:\.\d+)?x|倍速|speed)[^（）()]*[）)]/gi, "")
-    .replace(/[\s_-]*(?:加速版|降速版|减速版|加快速度|减慢速度|慢速|慢版|快版|加速|降速|减速|\d+(?:\.\d+)?x|speed\s*(?:up|down))\s*$/gi, "")
+  const base = normalizeUnicode(text).trim();
+  const noParen =
+    base.replace(/[（(][^（）()]*(?:版|\d+(?:\.\d+)?x|倍速|speed)[^（）()]*[）)]/gi, "").trim() || base;
+  const noTail = noParen
+    .replace(/[\s_]+(?:加速版|降速版|减速版|加快速度|减慢速度|慢速|慢版|快版|加速|降速|减速|\d+(?:\.\d+)?x|speed\s*(?:up|down))\s*$/gi, "")
     .trim();
+  return noTail || noParen;
 }
 
 /** 去掉扩展名及变速/版本后缀，用于匹配原曲与变速版或截图/歌词配对。 */
@@ -162,7 +165,8 @@ export function resolveSongAndActor(
   const raw = normalizeUnicode(rawAudioName).trim();
   if (!raw) return { songName: "", actor: extractSingerFromDir(dir, "") };
 
-  const dirMatchedRaw = dir ? matchDashSide(dir, [raw]) : null;
+  const rawSameAsDir = Boolean(dir && raw.toLocaleLowerCase() === dir.toLocaleLowerCase());
+  const dirMatchedRaw = dir && !rawSameAsDir ? matchDashSide(dir, [raw]) : null;
   if (dirMatchedRaw) {
     return {
       songName: raw,
@@ -354,13 +358,19 @@ export function applyCreditTableToJob(
   const composerRes = job.uploadType === "词作品" ? null : pick(hit?.composer, txtComp);
   const nextLyricist = lyricistRes?.value ?? "";
   const nextComposer = composerRes?.value ?? "";
+  const nextAudiovisualOwner = cleanCreditValue(hit?.audiovisualOwner);
+  const nextTableMatched = creditTable ? Boolean(hit) : undefined;
   const nextSource = [...new Set([lyricistRes?.src, composerRes?.src].filter(Boolean))].join("+");
   const changed =
     job.lyricist !== nextLyricist ||
     job.composer !== nextComposer ||
+    job.audiovisualOwner !== nextAudiovisualOwner ||
+    job.tableMatched !== nextTableMatched ||
     (job.creditSource ?? "") !== nextSource;
   job.lyricist = nextLyricist;
   job.composer = nextComposer;
+  job.audiovisualOwner = nextAudiovisualOwner;
+  job.tableMatched = nextTableMatched;
   job.creditSource = nextSource;
   return changed;
 }

@@ -58,7 +58,7 @@ function populateDetailRows(card: HTMLDetailsElement, item: PublishQueueItem): v
     ["歌手名", item.job.actor],
     ["词作者", item.job.lyricist || "（留空）"],
     ["曲作者", item.job.composer || "（留空）"],
-    ["录音录像创作者", "留空不填"],
+    ["录音录像创作者", item.job.audiovisualOwner || "（空白跳过）"],
     ["播放器截图", item.job.screenshotFile],
     ["音频", item.job.audioFile],
     ["歌词文件", `${item.job.lyricFile}（${item.job.lyricCharCount} 字符）`],

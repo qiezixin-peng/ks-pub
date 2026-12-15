@@ -57,7 +57,7 @@ export function buildPublishPanel(body: HTMLElement): void {
   };
   const autoSubmit = checkField("填完自动提交", true);
   const finishToList = checkField("末首保存至列表", false);
-  options.append(el("div", "ks-pub-status", "固定规则：「录音录像创作者」留空不填；仅上传播放器截图、音频与歌词，自动跳过曲谱与权利证明。"));
+  options.append(el("div", "ks-pub-status", "固定规则：「录音录像创作者」按表格填写（空白或缺失则跳过不填）；仅上传播放器截图、音频与歌词，自动跳过曲谱与权利证明。"));
   const forget = el("button", "ks-pub-next", "清除长期记忆");
   forget.type = "button";
   options.append(forget);
@@ -146,6 +146,8 @@ export function buildPublishPanel(body: HTMLElement): void {
   let statKey = "";
   let statSubmitted = 0;
   let statSkipped = 0;
+  let statAoFilled = 0;
+  let statTableMissed = 0;
   let statDefaultCredit = 0;
   let statManual = 0;
 
@@ -201,27 +203,28 @@ export function buildPublishPanel(body: HTMLElement): void {
   }
   skippedReport.addEventListener("toggle", syncSkippedDom);
 
-  function readProgressStats(batch: Batch): { submitted: number; skipped: number; defaultCredit: number; manual: number } {
-    const key = `${tableRevision}:${batch.items.length}:${batch.index}:${batch.phase}:${batch.items[batch.index]?.status ?? ""}:${batch.items[batch.index - 1]?.status ?? ""}`;
+  function readProgressStats(batch: Batch): {
+    submitted: number; skipped: number; aoFilled: number; tableMissed: number; defaultCredit: number; manual: number;
+  } {
+    const key = `${tableRevision}:${Boolean(activeCreditTable)}:${batch.items.length}:${batch.index}:${batch.phase}:${batch.items[batch.index]?.status ?? ""}:${batch.items[batch.index - 1]?.status ?? ""}`;
     if (batch !== statBatch || key !== statKey) {
-      statBatch = batch;
-      statKey = key;
-      let submitted = 0;
-      let skipped = 0;
-      let defaultCredit = 0;
-      let manual = 0;
+      statBatch = batch; statKey = key;
+      let submitted = 0, skipped = 0, aoFilled = 0, tableMissed = 0, defaultCredit = 0, manual = 0;
       for (const item of batch.items) {
         if (item.status === "submitted") submitted++;
         else if (item.status === "skipped") skipped++;
+        if (item.job.audiovisualOwner.trim()) aoFilled++;
+        if (activeCreditTable && item.job.tableMatched === false) tableMissed++;
         if (item.job.creditSource?.includes("默认/")) defaultCredit++;
         if (findManualInterventionIssues(item.job).length > 0) manual++;
       }
-      statSubmitted = submitted;
-      statSkipped = skipped;
-      statDefaultCredit = defaultCredit;
-      statManual = manual;
+      statSubmitted = submitted; statSkipped = skipped; statAoFilled = aoFilled;
+      statTableMissed = tableMissed; statDefaultCredit = defaultCredit; statManual = manual;
     }
-    return { submitted: statSubmitted, skipped: statSkipped, defaultCredit: statDefaultCredit, manual: statManual };
+    return {
+      submitted: statSubmitted, skipped: statSkipped, aoFilled: statAoFilled,
+      tableMissed: statTableMissed, defaultCredit: statDefaultCredit, manual: statManual,
+    };
   }
 
   function render(): void {
@@ -260,6 +263,8 @@ export function buildPublishPanel(body: HTMLElement): void {
       const counts = readProgressStats(batch);
       progressText.textContent = `进度 ${batch.index}/${batch.items.length} · 已提交 ${counts.submitted} · 重复跳过 ${counts.skipped}`;
       const metaParts: string[] = [];
+      if (counts.aoFilled > 0) metaParts.push(`含录音录像创作者 ${counts.aoFilled} 首`);
+      if (counts.tableMissed > 0) metaParts.push(`未命中表格 ${counts.tableMissed} 首`);
       if (counts.defaultCredit > 0) metaParts.push(`含词曲默认「/」${counts.defaultCredit} 首`);
       if (counts.manual > 0) metaParts.push(`超30字/缺项需人工 ${counts.manual} 首`);
       if (metaParts.length) {

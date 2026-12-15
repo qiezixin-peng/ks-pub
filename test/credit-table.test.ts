@@ -187,9 +187,92 @@ test("真实 9030 表格 快手9030首_(1).xlsx 解析与特殊字符匹配完�
   const buf = readFileSync(real9030Xlsx);
   const table = await parseCreditTableBuffer(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength), "快手9030首_(1).xlsx");
   assert.equal(table.rowCount, 9030);
+  assert.equal(table.hasAudiovisualOwnerCol, false);
+  assert.equal(table.audiovisualOwnerRowCount, 0);
   assert.deepEqual(lookupCreditTable(table, "梦境里的我（0.8x）", "音融三喜"), { lyricist: "任颖", composer: "任颖" });
   assert.deepEqual(lookupCreditTable(table, "烂尾剧本（0.8x）", "音融三喜"), { lyricist: "木卫", composer: "马凯" });
   assert.deepEqual(lookupCreditTable(table, "随便吧", "街头Mason"), { lyricist: "熠林文化/刘云", composer: "熠林文化/Yi Ming" });
   assert.deepEqual(lookupCreditTable(table, "bi bi la bu（0.7x）", "taptap"), { lyricist: "", composer: "Yi Ming" });
   assert.ok(lookupCreditTable(table, "你现在怎么样（降速版+AD1930：AI1930）", "Aurora极光"));
+});
+
+test("parseCreditTableBuffer 支持录音录像创作者列解析、占位符跳过、同名冲突降级及多表合并", async () => {
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const mkXlsx = (rows: string[][]) => {
+    const col = (c: number) => String.fromCharCode(65 + c);
+    const sheetXml = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows
+      .map(
+        (cols, r) =>
+          `<row r="${r + 1}">${cols
+            .map((v, c) => `<c r="${col(c)}${r + 1}" t="inlineStr"><is><t>${esc(v)}</t></is></c>`)
+            .join("")}</row>`,
+      )
+      .join("")}</sheetData></worksheet>`;
+    return buildZipBuffer({
+      "xl/workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/worksheets/sheet1.xml": sheetXml,
+    });
+  };
+
+  const buf1 = mkXlsx([
+    ["单曲名", "主要艺人", "曲作者", "词作者", "录音录像创作者"],
+    ["有创作者歌", "歌手甲", "曲A", "词A", "听见极光\\袁杰"],
+    ["占位符歌", "歌手乙", "曲B", "词B", "/"],
+    ["空白歌", "歌手丙", "曲C", "词C", ""],
+    ["冲突歌", "歌手丁1", "同曲", "同词", "创作者1"],
+    ["冲突歌", "歌手丁2", "同曲", "同词", "创作者2"],
+  ]);
+  const buf2 = mkXlsx([
+    ["单曲名", "主要艺人", "曲作者", "词作者", "录音录像创作者"],
+    ["表二新歌", "歌手戊", "曲E", "词E", "丁登音乐\\温温酱"],
+  ]);
+
+  const table = await parseCreditTableFiles([
+    new File([buf1], "part1.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+    new File([buf2], "part2.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+  ]);
+
+  assert.deepEqual(lookupCreditTable(table, "有创作者歌", "歌手甲"), {
+    lyricist: "词A",
+    composer: "曲A",
+    audiovisualOwner: "听见极光\\袁杰",
+  });
+  assert.deepEqual(lookupCreditTable(table, "占位符歌", "歌手乙"), { lyricist: "词B", composer: "曲B" });
+  assert.deepEqual(lookupCreditTable(table, "空白歌", "歌手丙"), { lyricist: "词C", composer: "曲C" });
+  // 同歌名不同艺人词曲一致但录音录像创作者冲突：仅歌手+歌名精确返回对应值，无歌手降级时不误填冲突的录音录像创作者
+  assert.deepEqual(lookupCreditTable(table, "冲突歌", "歌手丁1"), {
+    lyricist: "同词",
+    composer: "同曲",
+    audiovisualOwner: "创作者1",
+  });
+  assert.deepEqual(lookupCreditTable(table, "冲突歌", ""), { lyricist: "同词", composer: "同曲" });
+  assert.equal(table.hasAudiovisualOwnerCol, true);
+  assert.equal(table.audiovisualOwnerRowCount, 4);
+  assert.deepEqual(lookupCreditTable(table, "表二新歌", "歌手戊"), {
+    lyricist: "词E",
+    composer: "曲E",
+    audiovisualOwner: "丁登音乐\\温温酱",
+  });
+});
+
+const realWithAoXlsx = "C:\\Users\\admin\\.t3\\userdata\\attachments\\14a12073-ce53-4658-a815-589438fc711d-b9f53117-083e-4a7e-b5a6-ff0a90a87e62-xlsx.xlsx";
+test("真实 7339 表格 快手插件导入表格.xlsx 解析与录音录像创作者匹配", { skip: !existsSync(realWithAoXlsx) }, async () => {
+  const buf = readFileSync(realWithAoXlsx);
+  const table = await parseCreditTableBuffer(
+    buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    "快手插件导入表格.xlsx",
+  );
+  assert.equal(table.rowCount, 7339);
+  assert.equal(table.hasAudiovisualOwnerCol, true);
+  assert.equal(table.audiovisualOwnerRowCount, 5073);
+  assert.deepEqual(lookupCreditTable(table, "梦境里的我（0.7x Reverb）", "音融三喜"), {
+    lyricist: "任颖",
+    composer: "任颖",
+    audiovisualOwner: "听见极光\\袁杰",
+  });
+  assert.deepEqual(lookupCreditTable(table, "Just let me floating（加速版）", "Aurora极光"), {
+    lyricist: "搞什么音乐",
+    composer: "搞什么音乐",
+  });
 });

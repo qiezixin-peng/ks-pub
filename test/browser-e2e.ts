@@ -284,13 +284,17 @@ async function main(): Promise<void> {
                 confirmBtnReady: Boolean(runBtn && !runBtn.disabled && runBtn.textContent?.includes("确认无表格，直接开传")),
                 tableBarUnlocked: Boolean(tableInput && !tableInput.disabled && pickBtn && !pickBtn.disabled),
                 zeroSubBeforeTable: Array.isArray(preState.submissions) && preState.submissions.length === 0,
-                preCardHasSlash: preCardText.includes("词作者：/") && preCardText.includes("曲作者：/"),
+                preCardHasSlash:
+                  preCardText.includes("词作者：/") &&
+                  preCardText.includes("曲作者：/") &&
+                  preCardText.includes("录音录像创作者：（空白跳过）"),
               };
               sessionStorage.setItem(gateCheckKey, JSON.stringify(preGateChecks));
 
-              const rows: string[][] = [["歌曲名称", "歌手名", "词作者", "曲作者"]];
+              const rows: string[][] = [["歌曲名称", "歌手名", "词作者", "曲作者", "录音录像创作者"]];
               for (let i = 1; i <= 10; i++) {
-                rows.push([`延迟曲${String(i).padStart(3, "0")}`, "测试歌手", "迟来词作者", "迟来曲作者"]);
+                const ao = i % 2 === 1 ? "听见极光\\创作者A" : "";
+                rows.push([`延迟曲${String(i).padStart(3, "0")}`, "测试歌手", "迟来词作者", "迟来曲作者", ao]);
               }
               const xlsxFile = buildMinimalXlsx(rows);
               const xlsxDrop = new Event("drop", { bubbles: true, cancelable: true });
@@ -505,10 +509,16 @@ async function main(): Promise<void> {
           }
           const postCardText = firstCard?.textContent ?? "";
           const metaText = panel.querySelector(".ks-pub-batch-meta")?.textContent ?? "";
+          const tableInfoText = panel.querySelector(".ks-pub-table-info")?.textContent ?? "";
           const subs = resp.submissions as Array<Record<string, unknown>>;
           const allUpdated =
             subs.length === 10 &&
-            subs.every((s) => s.lyricist === "迟来词作者" && s.composer === "迟来曲作者");
+            subs.every(
+              (s, idx) =>
+                s.lyricist === "迟来词作者" &&
+                s.composer === "迟来曲作者" &&
+                s.audiovisualOwner === (idx % 2 === 0 ? "听见极光\\创作者A" : ""),
+            );
           const ok =
             b.items.length === 10 &&
             b.items.every((i) => i.status === "submitted") &&
@@ -520,7 +530,11 @@ async function main(): Promise<void> {
             allUpdated &&
             postCardText.includes("迟来词作者") &&
             postCardText.includes("迟来曲作者") &&
-            !metaText.includes("默认「/」");
+            postCardText.includes("听见极光\\创作者A") &&
+            tableInfoText.includes("含录音录像创作者 5 条") &&
+            metaText.includes("含录音录像创作者 5 首") &&
+            !metaText.includes("默认「/」") &&
+            !metaText.includes("未命中表格");
           window.testResult = {
             ok,
             scenario,
@@ -528,6 +542,7 @@ async function main(): Promise<void> {
             submissionsCount: subs.length,
             sampleSub: subs[0],
             postCardText,
+            tableInfoText,
             metaText,
           };
           return;

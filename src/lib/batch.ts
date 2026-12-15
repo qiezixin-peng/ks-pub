@@ -310,6 +310,10 @@ export function findManualInterventionIssues(job: CompositionJob, _lyricFile?: F
   checkText("歌手名", job.actor);
   if (job.uploadType !== "曲作品") checkText("词作者", job.lyricist);
   if (job.uploadType !== "词作品") checkText("曲作者", job.composer);
+  const ao = job.audiovisualOwner.trim();
+  if (ao.length > MAX_FIELD_LEN) {
+    issues.push(`录音录像创作者超过${MAX_FIELD_LEN}字（当前${ao.length}字，需精简${ao.length - MAX_FIELD_LEN}字）`);
+  }
   return issues;
 }
 

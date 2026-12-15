@@ -6,12 +6,19 @@ export const LEGACY_XLS_EXT = /\.xls$/i;
 export interface CreditEntry {
   lyricist: string;
   composer: string;
+  audiovisualOwner?: string;
+}
+
+function buildEntry(lyricist: string, composer: string, audiovisualOwner = ""): CreditEntry {
+  return audiovisualOwner ? { lyricist, composer, audiovisualOwner } : { lyricist, composer };
 }
 
 export interface CreditTableIndex {
   fileNames: string[];
   rowCount: number;
   updatedAt: number;
+  hasAudiovisualOwnerCol?: boolean;
+  audiovisualOwnerRowCount?: number;
   byArtistFullTitle: Record<string, CreditEntry>;
   byArtistBaseTitle: Record<string, CreditEntry>;
   byFullTitle: Record<string, CreditEntry | null>;
@@ -220,6 +227,7 @@ interface SheetCols {
   albumArtistCol: number;
   lyricistCol: number;
   composerCol: number;
+  audiovisualOwnerCol: number;
 }
 
 function detectColumns(rows: string[][]): SheetCols | null {
@@ -231,6 +239,7 @@ function detectColumns(rows: string[][]): SheetCols | null {
     let titleCol = -1;
     let lyricistCol = -1;
     let composerCol = -1;
+    let audiovisualOwnerCol = -1;
     const artistCols: number[] = [];
     const versionCols: number[] = [];
 
@@ -243,6 +252,8 @@ function detectColumns(rows: string[][]): SheetCols | null {
         lyricistCol = c;
       } else if (composerCol < 0 && !label.includes("比例") && !label.includes("真实") && ["曲作者", "作曲", "曲作者名称", "谱曲", "composer"].includes(label)) {
         composerCol = c;
+      } else if (audiovisualOwnerCol < 0 && !label.includes("比例") && !label.includes("真实") && ["录音录像创作者", "录音录像制作者", "录音录像权人", "录音制作者", "录音录像", "audiovisualowner"].includes(label)) {
+        audiovisualOwnerCol = c;
       } else if (["主要艺人", "艺人名", "歌手名", "歌手", "表演者", "艺人", "artist"].includes(label)) {
         artistCols.push(c);
       } else if (["版本", "歌曲版本", "单曲版本", "version"].includes(label)) {
@@ -250,7 +261,7 @@ function detectColumns(rows: string[][]): SheetCols | null {
       }
     }
 
-    if (titleCol >= 0 && (lyricistCol >= 0 || composerCol >= 0)) {
+    if (titleCol >= 0 && (lyricistCol >= 0 || composerCol >= 0 || audiovisualOwnerCol >= 0)) {
       const trackArtist = artistCols.find((c) => c > titleCol);
       const albumArtist = artistCols.find((c) => c < titleCol);
       return {
@@ -261,6 +272,7 @@ function detectColumns(rows: string[][]): SheetCols | null {
         albumArtistCol: trackArtist != null ? (albumArtist ?? -1) : -1,
         lyricistCol,
         composerCol,
+        audiovisualOwnerCol,
       };
     }
   }
@@ -269,14 +281,15 @@ function detectColumns(rows: string[][]): SheetCols | null {
 
 function mergePreferMore(existing: CreditEntry | undefined, next: CreditEntry): CreditEntry {
   if (!existing) return next;
-  const exScore = Number(Boolean(existing.lyricist)) + Number(Boolean(existing.composer));
-  const nxScore = Number(Boolean(next.lyricist)) + Number(Boolean(next.composer));
+  const exScore = Number(Boolean(existing.lyricist)) + Number(Boolean(existing.composer)) + Number(Boolean(existing.audiovisualOwner));
+  const nxScore = Number(Boolean(next.lyricist)) + Number(Boolean(next.composer)) + Number(Boolean(next.audiovisualOwner));
   const primary = nxScore > exScore ? next : existing;
   const fallback = primary === next ? existing : next;
-  return {
-    lyricist: primary.lyricist || fallback.lyricist,
-    composer: primary.composer || fallback.composer,
-  };
+  return buildEntry(
+    primary.lyricist || fallback.lyricist,
+    primary.composer || fallback.composer,
+    primary.audiovisualOwner || fallback.audiovisualOwner || "",
+  );
 }
 
 function putTitleIndex(map: Record<string, CreditEntry | null>, key: string, entry: CreditEntry): void {
@@ -287,12 +300,15 @@ function putTitleIndex(map: Record<string, CreditEntry | null>, key: string, ent
   const conflictL = Boolean(prev.lyricist && entry.lyricist && prev.lyricist !== entry.lyricist);
   const conflictC = Boolean(prev.composer && entry.composer && prev.composer !== entry.composer);
   if (conflictL || conflictC) { map[key] = null; return; }
-  map[key] = { lyricist: prev.lyricist || entry.lyricist, composer: prev.composer || entry.composer };
+  const conflictA = Boolean(prev.audiovisualOwner && entry.audiovisualOwner && prev.audiovisualOwner !== entry.audiovisualOwner);
+  const nextA = conflictA ? "" : (prev.audiovisualOwner || entry.audiovisualOwner || "");
+  map[key] = buildEntry(prev.lyricist || entry.lyricist, prev.composer || entry.composer, nextA);
 }
 
 function emptyIndex(fileNames: string[]): CreditTableIndex {
   return {
     fileNames, rowCount: 0, updatedAt: Date.now(),
+    hasAudiovisualOwnerCol: false, audiovisualOwnerRowCount: 0,
     byArtistFullTitle: {}, byArtistBaseTitle: {}, byFullTitle: {}, byBaseTitle: {},
   };
 }
@@ -347,6 +363,7 @@ export async function parseCreditTableBuffer(buffer: ArrayBuffer, fileName: stri
     const rows = parseWorksheetRows(await readZipEntryText(bytes, meta), sharedStrings);
     const cols = detectColumns(rows);
     if (!cols) continue;
+    if (cols.audiovisualOwnerCol >= 0) index.hasAudiovisualOwnerCol = true;
 
     for (let r = cols.headerRowIdx + 1; r < rows.length; r++) {
       const row = rows[r]!;
@@ -358,7 +375,9 @@ export async function parseCreditTableBuffer(buffer: ArrayBuffer, fileName: stri
       const artists = [...new Set([artist, albumArtist].filter(Boolean))];
       const lyricist = cols.lyricistCol >= 0 ? cleanCreditValue(row[cols.lyricistCol]) : "";
       const composer = cols.composerCol >= 0 ? cleanCreditValue(row[cols.composerCol]) : "";
-      addEntryToIndex(index, title, version, artists, { lyricist, composer });
+      const audiovisualOwner = cols.audiovisualOwnerCol >= 0 ? cleanCreditValue(row[cols.audiovisualOwnerCol]) : "";
+      if (audiovisualOwner) index.audiovisualOwnerRowCount = (index.audiovisualOwnerRowCount ?? 0) + 1;
+      addEntryToIndex(index, title, version, artists, buildEntry(lyricist, composer, audiovisualOwner));
     }
   }
   return index;
@@ -379,6 +398,8 @@ export async function parseCreditTableFiles(files: File[]): Promise<CreditTableI
   const merged = emptyIndex([...new Set(parsed.flatMap((t) => t.fileNames))]);
   for (const item of parsed) {
     merged.rowCount += item.rowCount;
+    if (item.hasAudiovisualOwnerCol) merged.hasAudiovisualOwnerCol = true;
+    merged.audiovisualOwnerRowCount = (merged.audiovisualOwnerRowCount ?? 0) + (item.audiovisualOwnerRowCount ?? 0);
     for (const [k, v] of Object.entries(item.byArtistFullTitle)) {
       merged.byArtistFullTitle[k] = mergePreferMore(merged.byArtistFullTitle[k], v);
     }

@@ -31,8 +31,8 @@ export interface CompositionJob {
   lyricist: string;
   /** 曲作者（<=30 字，非「词作品」时必填）。 */
   composer: string;
-  /** 录音录像创作者：按约定固定留空不填。 */
-  audiovisualOwner: "";
+  /** 录音录像创作者（<=30 字，来自表格；空白/缺失则跳过不填）。 */
+  audiovisualOwner: string;
   /** 播放器截图文件名（正方形 >=640×640，<=10MB，不选封面图）。 */
   screenshotFile: string;
   /** 在队列项 files 中的下标。 */
@@ -53,6 +53,8 @@ export interface CompositionJob {
   txtComposer?: string;
   /** 词曲作者来源摘要（表格 / 歌词 / 默认/）。 */
   creditSource?: string;
+  /** 本次导表后是否成功匹配到表格记录（未导表为 undefined）。 */
+  tableMatched?: boolean;
 }
 
 export type PublishQueueStatus = "pending" | "running" | "review" | "failed" | "submitted" | "skipped";

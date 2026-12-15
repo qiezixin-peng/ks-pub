@@ -212,10 +212,18 @@ test("缺失必填项或空歌词时填完可用信息后暂停提示人工处�
         musicName: "12345678901234567890123456789012",
         lyricist: "",
         composer: "",
+        audiovisualOwner: "",
       },
       new File([], "empty.txt"),
     ),
     ["歌曲名称超过30字（当前32字，需精简2字）", "缺少词作者", "缺少曲作者"],
+  );
+  assert.deepEqual(
+    findManualInterventionIssues({
+      ...b.items[0]!.job,
+      audiovisualOwner: "1234567890123456789012345678901",
+    }),
+    ["录音录像创作者超过30字（当前31字，需精简1字）"],
   );
 });
 
